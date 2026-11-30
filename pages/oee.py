@@ -26,6 +26,7 @@ HORAS_MIN_RECORDE = 20.0           # recorde de moagem só considera dias com pe
 REF_ORG_RECORDE = "recorde"        # TCH de referência do orgânico = recorde de moagem do orgânico
 REF_ORG_CONVENCIONAL = "convencional"   # TCH de referência do orgânico = mesmo do convencional
 PARADAS_TODAS, PARADAS_INDUSTRIA, PARADAS_AGRICOLA = "todas", "industria", "agricola"
+TIPO_PROGRAMADA = "PARADA PROGRAMADA"
 # Paradas da AGRÍCOLA (mesma regra do MTBF, "paradas externas"); as demais são da INDÚSTRIA
 TIPOS_EXTERNOS = ["CLIMA", "INCENDIO ACIDENTAL"]
 LOCAIS_EXTERNOS = ["FRENTE DE COLHEITA"]
@@ -172,24 +173,39 @@ def classificar_origem_parada(paradas: pd.DataFrame) -> pd.Series:
     return pd.Series(np.where(agricola, PARADAS_AGRICOLA, PARADAS_INDUSTRIA), index=paradas.index)
 
 
-def horas_parada_por_dia(paradas: pd.DataFrame) -> pd.DataFrame:
-    """Distribui cada parada pelos dias do calendário (divide à meia-noite) e soma por origem."""
-    origem = classificar_origem_parada(paradas)
-    linhas = []
-    for ini, fim, org in zip(paradas["INICIO"], paradas["FIM"], origem):
-        t = ini
-        while t < fim:
-            prox = min(fim, t.normalize() + pd.Timedelta(days=1))
-            linhas.append((t.normalize(), org, (prox - t).total_seconds() / 3600.0))
-            t = prox
-    if not linhas:
-        return pd.DataFrame(columns=["Data", "h_parada_industria", "h_parada_agricola"])
-    x = pd.DataFrame(linhas, columns=["Data", "origem", "h"]).groupby(["Data", "origem"])["h"].sum().unstack(fill_value=0.0)
-    for c in (PARADAS_INDUSTRIA, PARADAS_AGRICOLA):
-        if c not in x.columns:
-            x[c] = 0.0
-    x = x.rename(columns={PARADAS_INDUSTRIA: "h_parada_industria", PARADAS_AGRICOLA: "h_parada_agricola"})
-    return x[["h_parada_industria", "h_parada_agricola"]].reset_index()
+def selecionar_falhas(paradas: pd.DataFrame, paradas_consideradas: str = PARADAS_TODAS,
+                      incluir_programadas: bool = False) -> pd.DataFrame:
+    """Paradas que contam como falha (mesma regra do MTBF): paradas programadas ficam de fora, a menos que
+    incluir_programadas; 'industria' / 'agricola' mantém só a origem escolhida."""
+    f = paradas
+    if not incluir_programadas:
+        f = f[f["Tipo de Parada"] != TIPO_PROGRAMADA]
+    if paradas_consideradas in (PARADAS_INDUSTRIA, PARADAS_AGRICOLA):
+        f = f[classificar_origem_parada(f) == paradas_consideradas]
+    return f
+
+
+def disponibilidade_inerente(horas_operadas: float, horas_parada: float, n_falhas: int) -> dict:
+    """Disponibilidade Inerente do MTBF: D = MTBF / (MTBF + MTTR) = Horas operadas / (Horas operadas + Horas de parada)."""
+    mtbf = horas_operadas / n_falhas if n_falhas > 0 else float("nan")
+    mttr = horas_parada / n_falhas if n_falhas > 0 else float("nan")
+    total = horas_operadas + horas_parada
+    return {
+        "D": horas_operadas / total if total > 0 else float("nan"),
+        "horas_operadas": horas_operadas, "horas_parada": horas_parada, "n_falhas": int(n_falhas),
+        "MTBF": mtbf, "MTTR": mttr,
+    }
+
+
+def disponibilidade_por(disp_f: pd.DataFrame, falhas_f: pd.DataFrame, chave: str) -> pd.DataFrame:
+    """Disponibilidade Inerente por grupo. disp_f precisa de HORAS_OPERADAS e falhas_f de DURACAO_H;
+    as duas precisam ter a coluna `chave` (SAFRA, MES, SEMANA, Data ou regime_dia)."""
+    ho = disp_f.groupby(chave)["HORAS_OPERADAS"].sum().rename("horas_operadas")
+    h = falhas_f.groupby(chave)["DURACAO_H"].agg(["sum", "size"]).rename(columns={"sum": "horas_parada", "size": "n_falhas"})
+    t = pd.concat([ho, h], axis=1).fillna(0.0)
+    tot = t["horas_operadas"] + t["horas_parada"]
+    t["D"] = (t["horas_operadas"] / tot).where(tot > 0)
+    return t
 
 
 # ------------------------- Preparação da base --------------------------------
@@ -219,8 +235,6 @@ def calcular_oee_diario(
     max_dias_desvio_isolado: int = MAX_DIAS_DESVIO_ISOLADO,
     metodo_desempenho: str = METODO_HORAS_MOAGEM,
     p_max_plausivel: float = P_MAX_PLAUSIVEL,
-    horas_paradas_dia: pd.DataFrame = None,
-    paradas_consideradas: str = PARADAS_TODAS,
     referencia_organico: str = REF_ORG_RECORDE,
 ) -> pd.DataFrame:
     """Calcula D, P, Q e OEE de cada dia (com todas as colunas auxiliares para consolidar).
@@ -232,9 +246,7 @@ def calcular_oee_diario(
     metodo_desempenho: "tch_efetivo" (12777 ÷ TCH de referência) ou "horas_moagem" (método anterior).
     p_max_plausivel: dia com P acima desse valor (x a referência) é descartado do P como erro de dado
     (0 desativa). Valores acima de 1,0 abaixo desse limite continuam valendo (dias de pico).
-    horas_paradas_dia: saída de horas_parada_por_dia (separa paradas da indústria e da agrícola).
-    paradas_consideradas: "todas", "industria" (tira do tempo programado as paradas da agrícola) ou
-    "agricola" (tira as da indústria).
+    A coluna D sai do aproveitamento 10884; na página ela é substituída pela Disponibilidade Inerente do MTBF.
     referencia_organico: "recorde" (recorde de moagem do orgânico nos dados) ou "convencional"
     (mesmo TCH do convencional, pela reta de regressão da fibra).
     """
@@ -306,30 +318,10 @@ def calcular_oee_diario(
     usar_recorde = referencia_organico == REF_ORG_RECORDE and not math.isnan(rec["tch"])
     d["tch_ref"] = np.where(d["regime_dia"] == "organico", rec["tch"] if usar_recorde else tch_conv, tch_conv)
 
-    # --- Disponibilidade: separa paradas da indústria e da agrícola
-    if horas_paradas_dia is not None and len(horas_paradas_dia) > 0:
-        mapa = horas_paradas_dia.drop_duplicates("Data").set_index("Data")
-        d["h_parada_industria"] = d["Data"].map(mapa["h_parada_industria"]).fillna(0.0)
-        d["h_parada_agricola"] = d["Data"].map(mapa["h_parada_agricola"]).fillna(0.0)
-    else:
-        d["h_parada_industria"] = 0.0
-        d["h_parada_agricola"] = 0.0
-    parado = (TEMPO_PROGRAMADO_H_DIA - d["tempo_moagem_h"]).clip(lower=0)
-    apontado = d["h_parada_industria"] + d["h_parada_agricola"]
-    fator = pd.Series(1.0, index=d.index)
-    excesso = apontado > parado                      # paradas simultâneas: limita ao tempo parado do dia
-    fator[excesso] = parado[excesso] / apontado[excesso]
-    d["h_ind_ef"] = d["h_parada_industria"] * fator
-    d["h_agr_ef"] = d["h_parada_agricola"] * fator
-    d["h_nao_apontada"] = (parado - d["h_ind_ef"] - d["h_agr_ef"]).clip(lower=0)
-    if paradas_consideradas == PARADAS_INDUSTRIA:
-        excluida = d["h_agr_ef"]
-    elif paradas_consideradas == PARADAS_AGRICOLA:
-        excluida = d["h_ind_ef"]
-    else:
-        excluida = 0.0
-    d["tempo_programado_h"] = TEMPO_PROGRAMADO_H_DIA - excluida
-    d["D"] = (d["tempo_moagem_h"] / d["tempo_programado_h"]).clip(0, 1)
+    # --- Disponibilidade (padrão do motor: aproveitamento 10884). Na página, D vem da
+    # Disponibilidade Inerente do MTBF (disponibilidade_por).
+    d["tempo_programado_h"] = TEMPO_PROGRAMADO_H_DIA
+    d["D"] = d["D_apontada"]
 
     # --- Desempenho (pode passar de 1,0 em dias de pico)
     # Método padrão: TCH efetivo (12777) comparado com o TCH de referência do regime do dia.
@@ -386,12 +378,14 @@ def calcular_oee_diario(
 
 # ------------------------- Consolidação por período --------------------------
 
-def consolidar(d: pd.DataFrame, meta_ef: float = META_EFICIENCIA_GLOBAL) -> dict:
+def consolidar(d: pd.DataFrame, meta_ef: float = META_EFICIENCIA_GLOBAL, D_externo: float = None) -> dict:
     """Consolida um período somando os totais (nunca média simples de percentuais diários)."""
     nan = float("nan")
     t_prog = d["tempo_programado_h"].sum()
     t_moagem = d["tempo_moagem_h"].sum()
     D = t_moagem / t_prog if t_prog > 0 else nan
+    if D_externo is not None:          # na página: Disponibilidade Inerente do MTBF
+        D = D_externo
 
     v = d[d["p_valido"]]
     cap = v["cap_teorica_t"].sum()
@@ -426,8 +420,7 @@ def consolidar(d: pd.DataFrame, meta_ef: float = META_EFICIENCIA_GLOBAL) -> dict
         "tch_real": moida_v / v["horas_p_h"].sum() if v["horas_p_h"].sum() > 0 else nan,
         "tch_ref": cap / v["horas_p_h"].sum() if v["horas_p_h"].sum() > 0 else nan,
         "dias_p_descartados": int(d["p_descartado"].sum()),
-        "h_parada_industria": d["h_ind_ef"].sum(), "h_parada_agricola": d["h_agr_ef"].sum(),
-        "h_nao_apontada": d["h_nao_apontada"].sum(),
+
         "acucar_t": kg / 1000.0, "etanol_m3": vol_et,
         "dias": int(len(d)), "dias_p_maior_1": int((d["P"] > 1.0).sum()),
         "dias_conv": int((d["regime_dia"] == "convencional").sum()),
@@ -438,10 +431,12 @@ def consolidar(d: pd.DataFrame, meta_ef: float = META_EFICIENCIA_GLOBAL) -> dict
     }
 
 
-def consolidar_por(d: pd.DataFrame, chave: str, meta_ef: float = META_EFICIENCIA_GLOBAL) -> pd.DataFrame:
+def consolidar_por(d: pd.DataFrame, chave: str, meta_ef: float = META_EFICIENCIA_GLOBAL,
+                   D_por_grupo: pd.Series = None) -> pd.DataFrame:
     linhas = []
     for k, g in d.groupby(chave, sort=True):
-        linha = consolidar(g, meta_ef)
+        D_ext = None if D_por_grupo is None else D_por_grupo.get(k, float("nan"))
+        linha = consolidar(g, meta_ef, D_ext)
         linha[chave] = k
         linhas.append(linha)
     return pd.DataFrame(linhas)
@@ -478,14 +473,21 @@ def validar_escalas(diario: pd.DataFrame) -> list:
         if med < 1000 or med > 40000:
             avisos.append(f"Mediana de cana moída por dia = {med:,.0f} t (esperado de 10.000 a 17.000 t). "
                           "Verifique se a coluna 12513 está em toneladas.".replace(",", "."))
-    n_desc = int(diario["fibra_descartada"].sum())
-    if n_desc > 0:
-        avisos.append(f"{n_desc} dia(s) com fibra impossível (fora de {FIBRA_PLAUSIVEL_MIN:g}% a {FIBRA_PLAUSIVEL_MAX:g}%) "
-                      "foram descartados; vale a última fibra válida. Veja a lista em Mais Detalhes.")
     n_apr = int((diario["aproveit_moagem_pct"] > 100.0001).sum())
     if n_apr > 0:
         avisos.append(f"{n_apr} dia(s) com aproveitamento do tempo de moagem acima de 100% (limitado a 100%).")
     return avisos
+
+
+def avisos_fibra(diario: pd.DataFrame):
+    """(aviso, info) sobre fibra impossível (descartada) e fora de 11–16% (extrapolada pela reta)."""
+    n_desc = int(diario["fibra_descartada"].sum())
+    n_extra = int(diario["fibra_extrapolada"].sum())
+    aviso = (f"{n_desc} dia(s) com fibra impossível (fora de {FIBRA_PLAUSIVEL_MIN:g}% a {FIBRA_PLAUSIVEL_MAX:g}%) "
+             "foram descartados; vale a última fibra válida.") if n_desc > 0 else None
+    info = (f"{n_extra} dia(s) com fibra fora de 11% a 16%: o TCH de referência foi calculado pela equação da reta."
+            ) if n_extra > 0 else None
+    return aviso, info
 
 
 def classificar_safra(data) -> str:
@@ -550,8 +552,10 @@ def _parse_data(serie):
     return out
 
 
-PLANILHA_PARADAS = "Paradas_25_26"   # mesma planilha usada no MTBF
+PLANILHA_PARADAS = "Paradas_25_26"   # mesmas planilhas usadas no MTBF
 ABA_PARADAS = "Paradas_25_26"
+PLANILHA_DISP = "Disponibilidade"
+ABA_DISP = "Disponibilidade"
 
 
 def _parse_datetime(serie):
@@ -607,30 +611,61 @@ def carregar_paradas():
     gc = get_gspread_client()
     aba = gc.open(PLANILHA_PARADAS).worksheet(ABA_PARADAS)
     df = pd.DataFrame(aba.get_all_records())
+
     df["INICIO"] = _parse_datetime(df["Início (Data/Hora)"])
     df["FIM"] = _parse_datetime(df["Fim (Data/Hora)"])
     df = df.dropna(subset=["INICIO", "FIM"])
-    df = df[df["FIM"] > df["INICIO"]]
+
     for col in ["Localização", "Área / Setor", "Tipo de Parada"]:
         df[col] = df[col].astype(str).str.strip()
     df["Tipo de Parada"] = df["Tipo de Parada"].str.upper()
-    df["AREA"] = df["Área / Setor"].str.split("/").str[0].str.strip().str.upper()
+
+    # Duração recalculada por Fim - Início (igual ao MTBF)
+    df["DURACAO_H"] = (df["FIM"] - df["INICIO"]).dt.total_seconds() / 3600
+    df = df[df["DURACAO_H"] > 0]
+    df["DATA_CONVERTIDA"] = df["INICIO"].dt.normalize()
+
+    # "Área / Setor" -> macro-área (antes da barra), igual ao MTBF
+    df["AREA"] = df["Área / Setor"].str.split("/").str[0].str.strip()
+    df.loc[df["AREA"].str.upper().str.startswith("UTIL"), "AREA"] = "UTILIDADES"
+    df.loc[df["AREA"].str.upper().str.startswith("PRODU"), "AREA"] = "PRODUÇÃO"
     return df.sort_values("INICIO").reset_index(drop=True)
 
 
 @st.cache_data(ttl=300)
-def calcular_horas_parada_por_dia(paradas_df):
-    return horas_parada_por_dia(paradas_df)
+def carregar_disponibilidade():
+    gc = get_gspread_client()
+    aba = gc.open(PLANILHA_DISP).worksheet(ABA_DISP)
+    df = pd.DataFrame(aba.get_all_records())
+    df.columns = ["Data", "DIAS_MOAGEM"]
+    df["Data"] = _parse_datetime(df["Data"]).dt.normalize()
+    df["DIAS_MOAGEM"] = _para_float(df["DIAS_MOAGEM"])
+    df = df.dropna(subset=["Data", "DIAS_MOAGEM"])
+    # O histórico pode ter blocos repetidos: mantém 1 registro por dia (igual ao MTBF)
+    df = df.drop_duplicates(subset="Data", keep="last").sort_values("Data")
+    df["HORAS_OPERADAS"] = df["DIAS_MOAGEM"] * 24
+    return df.reset_index(drop=True)
+
+
+def _chaves_tempo(frame, coluna_data):
+    """Cria as chaves de agrupamento (iguais nas bases de disponibilidade e de paradas)."""
+    frame["SAFRA"] = frame[coluna_data].apply(classificar_safra)
+    frame["MES"] = frame[coluna_data].dt.to_period("M").dt.to_timestamp()
+    frame["SEMANA"] = frame[coluna_data].dt.to_period("W-SUN").dt.start_time
+    frame["Data"] = frame[coluna_data]
+    return frame
 
 
 base, avisos_escala = normalizar_escalas(carregar_desempenho())
-horas_dia = calcular_horas_parada_por_dia(carregar_paradas())
+disp = _chaves_tempo(carregar_disponibilidade(), "Data")
+paradas = _chaves_tempo(carregar_paradas(), "DATA_CONVERTIDA")
 
 
 # _________________________ Aplicação de Filtros _____________________________
 
-data_min, data_max = base["Data"].min().date(), base["Data"].max().date()
-safras_disponiveis = sorted({classificar_safra(x) for x in base["Data"]})
+data_min = min(base["Data"].min(), disp["Data"].min(), paradas["DATA_CONVERTIDA"].min()).date()
+data_max = max(base["Data"].max(), disp["Data"].max(), paradas["DATA_CONVERTIDA"].max()).date()
+safras_disponiveis = sorted(set(base["Data"].apply(classificar_safra)) | set(disp["SAFRA"]) | set(paradas["SAFRA"]))
 
 with st.expander("Abrir Filtros"):
     safra_selecionada = st.multiselect("Selecione a Safra", safras_disponiveis)
@@ -641,6 +676,7 @@ with st.expander("Abrir Filtros"):
         "Paradas consideradas na disponibilidade",
         ["Todas as paradas", "Somente paradas da indústria", "Somente paradas da agrícola"],
     )
+    incluir_programadas = st.checkbox("Incluir paradas programadas como falha", value=False)
     ref_org_label = st.selectbox(
         "Referência do desempenho no orgânico",
         ["Recorde de moagem do orgânico", "Mesmo TCH do açúcar convencional"],
@@ -676,13 +712,22 @@ paradas_cons = {"Todas as paradas": PARADAS_TODAS, "Somente paradas da indústri
                 "Somente paradas da agrícola": PARADAS_AGRICOLA}[paradas_label]
 ref_org = REF_ORG_RECORDE if ref_org_label.startswith("Recorde") else REF_ORG_CONVENCIONAL
 diario = calcular_oee_diario(
-    base, meta_ef, zero_nao_informado, int(max_desvio), METODO_HORAS_MOAGEM, p_max,
-    horas_dia, paradas_cons, ref_org,
+    base, meta_ef, zero_nao_informado, int(max_desvio), METODO_HORAS_MOAGEM, p_max, ref_org,
 )
 recorde = recorde_organico(diario)
 diario["SAFRA"] = diario["Data"].apply(classificar_safra)
 diario["MES"] = diario["Data"].dt.to_period("M").dt.to_timestamp()
 diario["SEMANA"] = diario["Data"].dt.to_period("W-SUN").dt.start_time
+
+# Disponibilidade = Disponibilidade Inerente do MTBF: D = MTBF / (MTBF + MTTR) = HO / (HO + horas de parada)
+regime_por_data = diario.drop_duplicates("Data").set_index("Data")["regime_dia"]
+disp["regime_dia"] = disp["Data"].map(regime_por_data)
+paradas["regime_dia"] = paradas["Data"].map(regime_por_data)
+falhas_base = selecionar_falhas(paradas, paradas_cons, incluir_programadas)
+
+D_dia = disponibilidade_por(disp, falhas_base, "Data")["D"]
+diario["D"] = diario["Data"].map(D_dia)
+diario["OEE"] = diario["D"] * diario["P"] * diario["Q"]
 
 df = diario[(diario["Data"] >= pd.Timestamp(data_inicial)) & (diario["Data"] <= pd.Timestamp(data_final))]
 if safra_selecionada:
@@ -699,10 +744,22 @@ if df.empty:
     st.info("Sem dados para os filtros selecionados.")
     st.stop()
 
-res = consolidar(df, meta_ef)
+# Mesmos filtros do MTBF: período e safra (disponibilidade pela data do dia; falhas pela data de início)
+disp_f = disp[(disp["Data"] >= pd.Timestamp(data_inicial)) & (disp["Data"] <= pd.Timestamp(data_final))]
+falhas_f = falhas_base[(falhas_base["Data"] >= pd.Timestamp(data_inicial)) & (falhas_base["Data"] <= pd.Timestamp(data_final))]
+if safra_selecionada:
+    disp_f = disp_f[disp_f["SAFRA"].isin(safra_selecionada)]
+    falhas_f = falhas_f[falhas_f["SAFRA"].isin(safra_selecionada)]
+if regime_selecionado != "Todos":
+    datas_regime = set(df["Data"])
+    disp_f = disp_f[disp_f["Data"].isin(datas_regime)]
+    falhas_f = falhas_f[falhas_f["Data"].isin(datas_regime)]
+
+d_tot = disponibilidade_inerente(disp_f["HORAS_OPERADAS"].sum(), falhas_f["DURACAO_H"].sum(), len(falhas_f))
+res = consolidar(df, meta_ef, d_tot["D"])
 
 chave = {"Mês": "MES", "Semana": "SEMANA", "Safra": "SAFRA", "Dia": "Data"}[agrupamento]
-evolucao = consolidar_por(df, chave, meta_ef)
+evolucao = consolidar_por(df, chave, meta_ef, disponibilidade_por(disp_f, falhas_f, chave)["D"])
 if chave == "MES":
     evolucao["Período"] = evolucao[chave].dt.strftime("%m/%Y")
 elif chave == "SEMANA":
@@ -712,8 +769,8 @@ elif chave == "Data":
 else:
     evolucao["Período"] = evolucao[chave]
 
-por_safra = consolidar_por(df, "SAFRA", meta_ef)
-por_regime = consolidar_por(df, "regime_dia", meta_ef)
+por_safra = consolidar_por(df, "SAFRA", meta_ef, disponibilidade_por(disp_f, falhas_f, "SAFRA")["D"])
+por_regime = consolidar_por(df, "regime_dia", meta_ef, disponibilidade_por(disp_f, falhas_f, "regime_dia")["D"])
 
 COR = {"Disponibilidade": "#636EFA", "Desempenho": "#EF553B", "Qualidade": "#00CC96", "OEE": "#AB63FA"}
 
@@ -723,10 +780,6 @@ st.title("OEE - Overall Equipment Effectiveness")
 
 for aviso in avisos_escala + validar_escalas(diario):
     st.warning(aviso)
-n_extra = int(diario["fibra_extrapolada"].sum())
-if n_extra > 0:
-    st.info(f"{n_extra} dia(s) com fibra fora de 11% a 16%: o TCH de referência foi calculado pela equação da reta "
-            "(ver Mais Detalhes).")
 
 l1c1, l1c2, l1c3, l1c4 = st.columns(4)
 l2c1, l2c2, l2c3, l2c4 = st.columns(4)
@@ -751,27 +804,24 @@ with l1c1:
         """)
 
 with l1c2:
-    st.metric("Disponibilidade (D)", pct(res["D"]))
-    st.caption(f"{fmt(res['tempo_moagem_h'], 0)} h de moagem em {fmt(res['tempo_programado_h'], 0)} h consideradas")
-    st.caption(
-        f"Paradas: indústria {fmt(res['h_parada_industria'], 0)} h | agrícola {fmt(res['h_parada_agricola'], 0)} h "
-        f"| não apontadas {fmt(res['h_nao_apontada'], 0)} h"
-    )
+    st.metric("Disponibilidade (D)", pct(res["D"], 2))
+    st.caption(f"MTBF {fmt(d_tot['MTBF'], 2)} h | MTTR {fmt(d_tot['MTTR'], 2)} h | {fmt(d_tot['n_falhas'], 0)} falhas")
+    st.caption(f"{fmt(d_tot['horas_operadas'], 0)} h operadas | {fmt(d_tot['horas_parada'], 0)} h de parada")
     with st.popover("Como é calculada?"):
         st.write("""
-        D = Σ horas de moagem ÷ Σ horas consideradas
+        É a **Disponibilidade Inerente** da página de MTBF, com os mesmos dados e filtros:
 
-        Horas de moagem do dia = Aproveitamento do tempo de moagem (2015 10884) × 24 h.
-        Horas consideradas = 24 h por dia presente na base.
+        D = MTBF ÷ (MTBF + MTTR) = Horas operadas ÷ (Horas operadas + Horas de parada)
+
+        - Horas operadas = Σ (dias efetivos de moagem × 24) da planilha Disponibilidade.
+        - Horas de parada = Σ duração (fim − início) das paradas da planilha de Paradas, pelo dia de início.
+        - Paradas programadas não contam como falha, a menos que o filtro seja marcado.
 
         **Paradas consideradas** (filtro):
-        - Todas: nenhuma hora é retirada.
-        - Somente indústria: retira das horas consideradas o tempo de paradas da agrícola.
-        - Somente agrícola: retira o tempo de paradas da indústria.
-
-        Parada da agrícola = clima, incêndio acidental, Frente de Colheita ou área Agrícola (mesma regra do MTBF).
-        As demais são da indústria. As horas de cada parada vêm da planilha de Paradas e são limitadas
-        ao tempo em que a moagem ficou parada no dia. O tempo parado sem parada apontada aparece como "não apontadas".
+        - Todas as paradas.
+        - Somente indústria: exclui clima, incêndio acidental, Frente de Colheita e área Agrícola
+          (equivale a "Excluir paradas externas" do MTBF).
+        - Somente agrícola: conta apenas essas paradas.
         """)
 
 with l1c3:
@@ -964,6 +1014,11 @@ with l7c1:
 
         fibra_fora = diario[diario["fibra_fora_faixa"]].copy()
         st.subheader(f"Dias com Fibra Fora de 11% a 16% ({fmt(len(fibra_fora), 0)})")
+        aviso_fibra, info_fibra = avisos_fibra(diario)
+        if aviso_fibra:
+            st.warning(aviso_fibra)
+        if info_fibra:
+            st.info(info_fibra)
         if fibra_fora.empty:
             st.info("Nenhum dia com fibra fora da faixa de 11% a 16%.")
         else:
@@ -989,8 +1044,7 @@ with l7c1:
                 ("Cana moída (t)", fmt(x["cana_t"], 2)),
                 ("Aproveitamento do tempo de moagem 10884 (%)", fmt(x["aproveit_moagem_pct"], 2)),
                 ("Horas de moagem = aproveitamento × 24 (h)", fmt(x["tempo_moagem_h"], 3)),
-                ("Horas consideradas no dia (h)", fmt(x["tempo_programado_h"], 3)),
-                ("Disponibilidade D do dia", fmt(x["D"], 4)),
+                ("Disponibilidade D do dia (inerente: HO ÷ (HO + horas de parada))", fmt(x["D"], 4)),
                 ("Regime do dia", str(x["regime_dia"])),
                 ("Fibra informada 211 (%)", fmt(x["fibra_pct"], 4)),
                 ("Fibra usada (%)", fmt(x["fibra_usada"], 4) + (" (informada descartada)" if x["fibra_descartada"] else "")),
