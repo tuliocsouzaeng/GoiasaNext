@@ -21,6 +21,15 @@ KG_POR_SACA = 50.0                 # 12723 está em sacas de 50 kg
 TOLERANCIA_REGIME = 0.001          # 12723 >= 99,9% do açúcar do dia => dia 100% convencional
 MAX_DIAS_DESVIO_ISOLADO = 2        # até N dias seguidos "convencionais" entre dias orgânicos = desvio
 P_MAX_PLAUSIVEL = 2.0              # dia com P acima de 2x a referência é tratado como erro de dado
+FIBRA_PLAUSIVEL_MIN, FIBRA_PLAUSIVEL_MAX = 8.0, 25.0   # fibra % cana fora disso é impossível: descartada
+HORAS_MIN_RECORDE = 20.0           # recorde de moagem só considera dias com pelo menos 20 h de moagem
+REF_ORG_RECORDE = "recorde"        # TCH de referência do orgânico = recorde de moagem do orgânico
+REF_ORG_CONVENCIONAL = "convencional"   # TCH de referência do orgânico = mesmo do convencional
+PARADAS_TODAS, PARADAS_INDUSTRIA, PARADAS_AGRICOLA = "todas", "industria", "agricola"
+# Paradas da AGRÍCOLA (mesma regra do MTBF, "paradas externas"); as demais são da INDÚSTRIA
+TIPOS_EXTERNOS = ["CLIMA", "INCENDIO ACIDENTAL"]
+LOCAIS_EXTERNOS = ["FRENTE DE COLHEITA"]
+AREAS_EXTERNAS = ["AGRÍCOLA"]
 METODO_TCH_EFETIVO = "tch_efetivo"       # P = 12777 / TCH de referência do regime
 METODO_HORAS_MOAGEM = "horas_moagem"     # P = cana / (horas de moagem 10884 x TCH de referência)
 
@@ -122,6 +131,67 @@ def tch_referencia_vetorizado(fibra_pct: pd.Series, fracao_org: pd.Series) -> pd
     return (1 - frac) * tch_c + frac * tch_o
 
 
+# ------------------ Reta de regressão TCH × fibra (convencional) ---------------
+
+def ajustar_reta_tch(regime: str = "convencional") -> dict:
+    """Ajusta TCH = a + b × fibra pelos pontos da tabela de capacidade. Retorna a, b e r²."""
+    regime = _normalizar_regime(regime)
+    fibras = np.array(sorted(CAPACIDADE_TCH_POR_FIBRA), dtype=float)
+    tch = np.array([CAPACIDADE_TCH_POR_FIBRA[f][regime] for f in sorted(CAPACIDADE_TCH_POR_FIBRA)], dtype=float)
+    b, a = np.polyfit(fibras, tch, 1)
+    r2 = float(np.corrcoef(fibras, tch)[0, 1] ** 2)
+    return {"a": float(a), "b": float(b), "r2": r2, "fibras": fibras, "tch": tch}
+
+
+RETA_TCH_CONVENCIONAL = ajustar_reta_tch("convencional")
+
+
+def tch_referencia_reta(fibra_pct):
+    """TCH de referência do convencional pela equação da reta (vale também acima de 16% e abaixo de 11%)."""
+    return RETA_TCH_CONVENCIONAL["a"] + RETA_TCH_CONVENCIONAL["b"] * pd.to_numeric(fibra_pct, errors="coerce")
+
+
+def recorde_organico(d: pd.DataFrame, horas_min: float = HORAS_MIN_RECORDE) -> dict:
+    """Recorde de moagem (t/h) em dia orgânico = maior cana ÷ horas de moagem, em dias com >= horas_min."""
+    x = d[(d["regime_dia"] == "organico") & (d["tempo_moagem_h"] >= horas_min) & (d["cana_t"] > 0)].copy()
+    if x.empty:
+        return {"tch": float("nan"), "data": None, "top": pd.DataFrame()}
+    x["tch_dia"] = x["cana_t"] / x["tempo_moagem_h"]
+    top = x.sort_values("tch_dia", ascending=False).head(5)[["Data", "cana_t", "tempo_moagem_h", "tch_dia"]]
+    return {"tch": float(top.iloc[0]["tch_dia"]), "data": top.iloc[0]["Data"], "top": top}
+
+
+def classificar_origem_parada(paradas: pd.DataFrame) -> pd.Series:
+    """'agricola' (clima, incêndio, Frente de Colheita, área Agrícola) ou 'industria' (demais)."""
+    area = paradas["AREA"].astype(str).str.upper()
+    agricola = (
+        paradas["Tipo de Parada"].astype(str).str.upper().isin(TIPOS_EXTERNOS)
+        | paradas["Localização"].astype(str).str.upper().isin(LOCAIS_EXTERNOS)
+        | area.isin(AREAS_EXTERNAS)
+    )
+    return pd.Series(np.where(agricola, PARADAS_AGRICOLA, PARADAS_INDUSTRIA), index=paradas.index)
+
+
+def horas_parada_por_dia(paradas: pd.DataFrame) -> pd.DataFrame:
+    """Distribui cada parada pelos dias do calendário (divide à meia-noite) e soma por origem."""
+    origem = classificar_origem_parada(paradas)
+    linhas = []
+    for ini, fim, org in zip(paradas["INICIO"], paradas["FIM"], origem):
+        t = ini
+        while t < fim:
+            prox = min(fim, t.normalize() + pd.Timedelta(days=1))
+            linhas.append((t.normalize(), org, (prox - t).total_seconds() / 3600.0))
+            t = prox
+    if not linhas:
+        return pd.DataFrame(columns=["Data", "h_parada_industria", "h_parada_agricola"])
+    x = pd.DataFrame(linhas, columns=["Data", "origem", "h"]).groupby(["Data", "origem"])["h"].sum().unstack(fill_value=0.0)
+    for c in (PARADAS_INDUSTRIA, PARADAS_AGRICOLA):
+        if c not in x.columns:
+            x[c] = 0.0
+    x = x.rename(columns={PARADAS_INDUSTRIA: "h_parada_industria", PARADAS_AGRICOLA: "h_parada_agricola"})
+    return x[["h_parada_industria", "h_parada_agricola"]].reset_index()
+
+
 # ------------------------- Preparação da base --------------------------------
 
 def padronizar_colunas(df: pd.DataFrame) -> pd.DataFrame:
@@ -147,8 +217,11 @@ def calcular_oee_diario(
     meta_ef: float = META_EFICIENCIA_GLOBAL,
     zero_como_nao_informado: bool = False,
     max_dias_desvio_isolado: int = MAX_DIAS_DESVIO_ISOLADO,
-    metodo_desempenho: str = METODO_TCH_EFETIVO,
+    metodo_desempenho: str = METODO_HORAS_MOAGEM,
     p_max_plausivel: float = P_MAX_PLAUSIVEL,
+    horas_paradas_dia: pd.DataFrame = None,
+    paradas_consideradas: str = PARADAS_TODAS,
+    referencia_organico: str = REF_ORG_RECORDE,
 ) -> pd.DataFrame:
     """Calcula D, P, Q e OEE de cada dia (com todas as colunas auxiliares para consolidar).
 
@@ -159,6 +232,11 @@ def calcular_oee_diario(
     metodo_desempenho: "tch_efetivo" (12777 ÷ TCH de referência) ou "horas_moagem" (método anterior).
     p_max_plausivel: dia com P acima desse valor (x a referência) é descartado do P como erro de dado
     (0 desativa). Valores acima de 1,0 abaixo desse limite continuam valendo (dias de pico).
+    horas_paradas_dia: saída de horas_parada_por_dia (separa paradas da indústria e da agrícola).
+    paradas_consideradas: "todas", "industria" (tira do tempo programado as paradas da agrícola) ou
+    "agricola" (tira as da indústria).
+    referencia_organico: "recorde" (recorde de moagem do orgânico nos dados) ou "convencional"
+    (mesmo TCH do convencional, pela reta de regressão da fibra).
     """
     d = base.copy().sort_values("Data").reset_index(drop=True)
     num = ["acucar_total_kg", "pct_acucar_conv", "pct_acucar_org", "acucar_conv_sc", "etanol_m3",
@@ -209,17 +287,49 @@ def calcular_oee_diario(
     d["org_kg"] = np.where(reg == "organico", total_kg, 0.0)
     d["desvio_org_kg"] = np.where((reg == "organico") & prod, conv_col_kg, 0.0)
 
-    # --- Fibra: dias sem medição usam o último valor conhecido
-    d["fibra_faltante"] = d["fibra_pct"].isna()
-    d["fibra_usada"] = d["fibra_pct"].ffill().bfill()
-    d["tch_ref"] = tch_referencia_vetorizado(d["fibra_usada"], d["fracao_org"])
-    d["fibra_grade"] = (np.floor(d["fibra_usada"] / FIBRA_PASSO + 0.5) * FIBRA_PASSO).clip(FIBRA_MIN, FIBRA_MAX)
-    d["fibra_fora_faixa"] = (d["fibra_pct"] < FIBRA_MIN) | (d["fibra_pct"] > FIBRA_MAX)   # só fibra informada
+    # --- Horas de moagem (base: aproveitamento 10884)
+    d["D_apontada"] = (d["aproveit_moagem_pct"] / 100.0).clip(0, 1)
+    d["tempo_moagem_h"] = d["D_apontada"] * TEMPO_PROGRAMADO_H_DIA
 
-    # --- Disponibilidade
-    d["tempo_programado_h"] = TEMPO_PROGRAMADO_H_DIA
-    d["D"] = (d["aproveit_moagem_pct"] / 100.0).clip(0, 1)
-    d["tempo_moagem_h"] = d["D"] * d["tempo_programado_h"]
+    # --- Fibra: valor impossível é descartado; dias sem medição usam a última fibra conhecida
+    fibra_inf = d["fibra_pct"]
+    d["fibra_descartada"] = fibra_inf.notna() & ((fibra_inf < FIBRA_PLAUSIVEL_MIN) | (fibra_inf > FIBRA_PLAUSIVEL_MAX))
+    fibra_ok = fibra_inf.where(~d["fibra_descartada"])
+    d["fibra_faltante"] = fibra_ok.isna()
+    d["fibra_usada"] = fibra_ok.ffill().bfill()
+    d["fibra_fora_faixa"] = fibra_inf.notna() & ((fibra_inf < FIBRA_MIN) | (fibra_inf > FIBRA_MAX))
+    d["fibra_extrapolada"] = d["fibra_fora_faixa"] & ~d["fibra_descartada"]
+
+    # --- TCH de referência: convencional pela reta da fibra; orgânico pelo recorde (ou pela mesma reta)
+    tch_conv = tch_referencia_reta(d["fibra_usada"]).clip(lower=1.0)
+    rec = recorde_organico(d)
+    usar_recorde = referencia_organico == REF_ORG_RECORDE and not math.isnan(rec["tch"])
+    d["tch_ref"] = np.where(d["regime_dia"] == "organico", rec["tch"] if usar_recorde else tch_conv, tch_conv)
+
+    # --- Disponibilidade: separa paradas da indústria e da agrícola
+    if horas_paradas_dia is not None and len(horas_paradas_dia) > 0:
+        mapa = horas_paradas_dia.drop_duplicates("Data").set_index("Data")
+        d["h_parada_industria"] = d["Data"].map(mapa["h_parada_industria"]).fillna(0.0)
+        d["h_parada_agricola"] = d["Data"].map(mapa["h_parada_agricola"]).fillna(0.0)
+    else:
+        d["h_parada_industria"] = 0.0
+        d["h_parada_agricola"] = 0.0
+    parado = (TEMPO_PROGRAMADO_H_DIA - d["tempo_moagem_h"]).clip(lower=0)
+    apontado = d["h_parada_industria"] + d["h_parada_agricola"]
+    fator = pd.Series(1.0, index=d.index)
+    excesso = apontado > parado                      # paradas simultâneas: limita ao tempo parado do dia
+    fator[excesso] = parado[excesso] / apontado[excesso]
+    d["h_ind_ef"] = d["h_parada_industria"] * fator
+    d["h_agr_ef"] = d["h_parada_agricola"] * fator
+    d["h_nao_apontada"] = (parado - d["h_ind_ef"] - d["h_agr_ef"]).clip(lower=0)
+    if paradas_consideradas == PARADAS_INDUSTRIA:
+        excluida = d["h_agr_ef"]
+    elif paradas_consideradas == PARADAS_AGRICOLA:
+        excluida = d["h_ind_ef"]
+    else:
+        excluida = 0.0
+    d["tempo_programado_h"] = TEMPO_PROGRAMADO_H_DIA - excluida
+    d["D"] = (d["tempo_moagem_h"] / d["tempo_programado_h"]).clip(0, 1)
 
     # --- Desempenho (pode passar de 1,0 em dias de pico)
     # Método padrão: TCH efetivo (12777) comparado com o TCH de referência do regime do dia.
@@ -316,6 +426,8 @@ def consolidar(d: pd.DataFrame, meta_ef: float = META_EFICIENCIA_GLOBAL) -> dict
         "tch_real": moida_v / v["horas_p_h"].sum() if v["horas_p_h"].sum() > 0 else nan,
         "tch_ref": cap / v["horas_p_h"].sum() if v["horas_p_h"].sum() > 0 else nan,
         "dias_p_descartados": int(d["p_descartado"].sum()),
+        "h_parada_industria": d["h_ind_ef"].sum(), "h_parada_agricola": d["h_agr_ef"].sum(),
+        "h_nao_apontada": d["h_nao_apontada"].sum(),
         "acucar_t": kg / 1000.0, "etanol_m3": vol_et,
         "dias": int(len(d)), "dias_p_maior_1": int((d["P"] > 1.0).sum()),
         "dias_conv": int((d["regime_dia"] == "convencional").sum()),
@@ -366,10 +478,10 @@ def validar_escalas(diario: pd.DataFrame) -> list:
         if med < 1000 or med > 40000:
             avisos.append(f"Mediana de cana moída por dia = {med:,.0f} t (esperado de 10.000 a 17.000 t). "
                           "Verifique se a coluna 12513 está em toneladas.".replace(",", "."))
-    n_fibra = int(diario["fibra_fora_faixa"].sum())
-    if n_fibra > 0:
-        avisos.append(f"{n_fibra} dia(s) com fibra fora de 11% a 16% (o TCH de referência usa o extremo da tabela). "
-                      "Veja a lista em Mais Detalhes e confira a coluna 211.")
+    n_desc = int(diario["fibra_descartada"].sum())
+    if n_desc > 0:
+        avisos.append(f"{n_desc} dia(s) com fibra impossível (fora de {FIBRA_PLAUSIVEL_MIN:g}% a {FIBRA_PLAUSIVEL_MAX:g}%) "
+                      "foram descartados; vale a última fibra válida. Veja a lista em Mais Detalhes.")
     n_apr = int((diario["aproveit_moagem_pct"] > 100.0001).sum())
     if n_apr > 0:
         avisos.append(f"{n_apr} dia(s) com aproveitamento do tempo de moagem acima de 100% (limitado a 100%).")
@@ -438,6 +550,21 @@ def _parse_data(serie):
     return out
 
 
+PLANILHA_PARADAS = "Paradas_25_26"   # mesma planilha usada no MTBF
+ABA_PARADAS = "Paradas_25_26"
+
+
+def _parse_datetime(serie):
+    """Aceita AAAA-MM-DD[ HH:MM[:SS]] e DD/MM/AAAA[ HH:MM[:SS]] sem trocar dia e mês."""
+    s_ = serie.astype(str).str.strip()
+    formatos = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y"]
+    out = pd.to_datetime(s_, format=formatos[0], errors="coerce")
+    for f in formatos[1:]:
+        out = out.fillna(pd.to_datetime(s_, format=f, errors="coerce"))
+    return out
+
+
 def _para_float(serie):
     """Aceita 0,42 / 0.42 / 1.234,5 e números já numéricos."""
     if pd.api.types.is_numeric_dtype(serie):
@@ -475,7 +602,29 @@ def carregar_desempenho():
     return df
 
 
+@st.cache_data(ttl=300)
+def carregar_paradas():
+    gc = get_gspread_client()
+    aba = gc.open(PLANILHA_PARADAS).worksheet(ABA_PARADAS)
+    df = pd.DataFrame(aba.get_all_records())
+    df["INICIO"] = _parse_datetime(df["Início (Data/Hora)"])
+    df["FIM"] = _parse_datetime(df["Fim (Data/Hora)"])
+    df = df.dropna(subset=["INICIO", "FIM"])
+    df = df[df["FIM"] > df["INICIO"]]
+    for col in ["Localização", "Área / Setor", "Tipo de Parada"]:
+        df[col] = df[col].astype(str).str.strip()
+    df["Tipo de Parada"] = df["Tipo de Parada"].str.upper()
+    df["AREA"] = df["Área / Setor"].str.split("/").str[0].str.strip().str.upper()
+    return df.sort_values("INICIO").reset_index(drop=True)
+
+
+@st.cache_data(ttl=300)
+def calcular_horas_parada_por_dia(paradas_df):
+    return horas_parada_por_dia(paradas_df)
+
+
 base, avisos_escala = normalizar_escalas(carregar_desempenho())
+horas_dia = calcular_horas_parada_por_dia(carregar_paradas())
 
 
 # _________________________ Aplicação de Filtros _____________________________
@@ -487,6 +636,14 @@ with st.expander("Abrir Filtros"):
     safra_selecionada = st.multiselect("Selecione a Safra", safras_disponiveis)
     regime_selecionado = st.selectbox(
         "Regime de produção (dia)", ["Todos", "Convencional", "Orgânico"]
+    )
+    paradas_label = st.selectbox(
+        "Paradas consideradas na disponibilidade",
+        ["Todas as paradas", "Somente paradas da indústria", "Somente paradas da agrícola"],
+    )
+    ref_org_label = st.selectbox(
+        "Referência do desempenho no orgânico",
+        ["Recorde de moagem do orgânico", "Mesmo TCH do açúcar convencional"],
     )
     periodo = st.date_input(
         "Período", value=(data_min, data_max), min_value=data_min, max_value=data_max
@@ -515,7 +672,14 @@ else:
 
 # O regime e o TCH são calculados sobre a base completa (herança de regime/fibra entre dias),
 # e só depois filtrados.
-diario = calcular_oee_diario(base, meta_ef, zero_nao_informado, int(max_desvio), METODO_HORAS_MOAGEM, p_max)
+paradas_cons = {"Todas as paradas": PARADAS_TODAS, "Somente paradas da indústria": PARADAS_INDUSTRIA,
+                "Somente paradas da agrícola": PARADAS_AGRICOLA}[paradas_label]
+ref_org = REF_ORG_RECORDE if ref_org_label.startswith("Recorde") else REF_ORG_CONVENCIONAL
+diario = calcular_oee_diario(
+    base, meta_ef, zero_nao_informado, int(max_desvio), METODO_HORAS_MOAGEM, p_max,
+    horas_dia, paradas_cons, ref_org,
+)
+recorde = recorde_organico(diario)
 diario["SAFRA"] = diario["Data"].apply(classificar_safra)
 diario["MES"] = diario["Data"].dt.to_period("M").dt.to_timestamp()
 diario["SEMANA"] = diario["Data"].dt.to_period("W-SUN").dt.start_time
@@ -559,12 +723,17 @@ st.title("OEE - Overall Equipment Effectiveness")
 
 for aviso in avisos_escala + validar_escalas(diario):
     st.warning(aviso)
+n_extra = int(diario["fibra_extrapolada"].sum())
+if n_extra > 0:
+    st.info(f"{n_extra} dia(s) com fibra fora de 11% a 16%: o TCH de referência foi calculado pela equação da reta "
+            "(ver Mais Detalhes).")
 
 l1c1, l1c2, l1c3, l1c4 = st.columns(4)
 l2c1, l2c2, l2c3, l2c4 = st.columns(4)
-l2bc1, l2bc2, l2bc3 = st.columns(3)
+l2bc1, l2bc2, l2bc3, l2bc4 = st.columns(4)
 l3c1 = st.columns(1)[0]
 l4c2 = st.columns(1)[0]
+l4dc1 = st.columns(1)[0]
 l5c1 = st.columns(1)[0]
 l6c1, l6c2 = st.columns(2)
 l7c1 = st.columns(1)[0]
@@ -583,13 +752,26 @@ with l1c1:
 
 with l1c2:
     st.metric("Disponibilidade (D)", pct(res["D"]))
-    st.caption(f"{fmt(res['tempo_moagem_h'], 0)} h de moagem em {fmt(res['tempo_programado_h'], 0)} h programadas")
+    st.caption(f"{fmt(res['tempo_moagem_h'], 0)} h de moagem em {fmt(res['tempo_programado_h'], 0)} h consideradas")
+    st.caption(
+        f"Paradas: indústria {fmt(res['h_parada_industria'], 0)} h | agrícola {fmt(res['h_parada_agricola'], 0)} h "
+        f"| não apontadas {fmt(res['h_nao_apontada'], 0)} h"
+    )
     with st.popover("Como é calculada?"):
         st.write("""
-        D = Σ horas de moagem ÷ Σ horas programadas
+        D = Σ horas de moagem ÷ Σ horas consideradas
 
         Horas de moagem do dia = Aproveitamento do tempo de moagem (2015 10884) × 24 h.
-        Horas programadas = 24 h por dia presente na base.
+        Horas consideradas = 24 h por dia presente na base.
+
+        **Paradas consideradas** (filtro):
+        - Todas: nenhuma hora é retirada.
+        - Somente indústria: retira das horas consideradas o tempo de paradas da agrícola.
+        - Somente agrícola: retira o tempo de paradas da indústria.
+
+        Parada da agrícola = clima, incêndio acidental, Frente de Colheita ou área Agrícola (mesma regra do MTBF).
+        As demais são da indústria. As horas de cada parada vêm da planilha de Paradas e são limitadas
+        ao tempo em que a moagem ficou parada no dia. O tempo parado sem parada apontada aparece como "não apontadas".
         """)
 
 with l1c3:
@@ -599,14 +781,19 @@ with l1c3:
         cap_txt += f" | {res['dias_p_descartados']} dia(s) descartado(s) como erro de dado"
     st.caption(cap_txt)
     with st.popover("Como é calculado?"):
-        st.write("""
+        st.write(f"""
         P = Σ cana moída ÷ Σ (horas de moagem × TCH de referência do dia)
 
         Horas de moagem = Aproveitamento do tempo de moagem (2015 10884) × 24 h.
         Dias com tempo de moagem zero ficam fora do cálculo de P.
-        """)
-        st.write("""
-        O TCH de referência é o máximo teórico por fibra (% cana, arredondada a 0,25 e limitada a 11–16) e por regime.
+
+        **TCH de referência**
+        - Convencional: equação da reta ajustada à tabela de capacidade,
+          TCH = {fmt(RETA_TCH_CONVENCIONAL['a'], 1)} {'−' if RETA_TCH_CONVENCIONAL['b'] < 0 else '+'} {fmt(abs(RETA_TCH_CONVENCIONAL['b']), 2)} × fibra (r² = {fmt(RETA_TCH_CONVENCIONAL['r2'], 4)}).
+          Vale também acima de 16% e abaixo de 11%. Fibra impossível (fora de {FIBRA_PLAUSIVEL_MIN:g}% a {FIBRA_PLAUSIVEL_MAX:g}%) é descartada
+          e vale a última fibra válida.
+        - Orgânico: {"recorde de moagem do orgânico nos dados (" + fmt(recorde["tch"], 1) + " t/h)" if ref_org == REF_ORG_RECORDE else "o mesmo TCH do convencional (pela reta)"}.
+
         Cada dia tem um único regime, definido por 2015 12723 (açúcar convencional, sc 50 kg):
         - 12723 = 0 -> dia orgânico.
         - 12723 igual ao açúcar total do dia -> dia convencional.
@@ -667,6 +854,14 @@ with l2bc3:
     st.metric("Dias de Desvio Isolado", fmt(res["dias_desvio_isolado"], 0))
     st.caption("Dias 100% 'convencionais' entre dias orgânicos, tratados como orgânico desviado.")
 
+with l2bc4:
+    st.metric("Recorde de Moagem Orgânico", fmt(recorde["tch"], 1, " t/h"))
+    if recorde["data"] is not None:
+        st.caption(
+            f"em {recorde['data'].strftime('%d/%m/%Y')} (dias com {HORAS_MIN_RECORDE:g} h ou mais). "
+            + ("É a referência do orgânico." if ref_org == REF_ORG_RECORDE else "Não está sendo usado como referência.")
+        )
+
 with l3c1:
     ev = evolucao.copy()
     fig = go.Figure()
@@ -694,6 +889,32 @@ with l4c2:
     fig.update_layout(title=f"TCH Real × Referência (por {agrupamento.lower()})",
                       yaxis_title="t/h", legend=dict(orientation="h"))
     fig.update_xaxes(type="category")
+    mostrar(fig)
+
+with l4dc1:
+    reta = RETA_TCH_CONVENCIONAL
+    grade = np.linspace(10.0, 18.0, 81)
+    tch_reta = reta["a"] + reta["b"] * grade
+    dentro = (grade >= FIBRA_MIN) & (grade <= FIBRA_MAX)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=reta["tch"], y=reta["fibras"], mode="markers", name="Tabela de capacidade (convencional)",
+                             marker=dict(size=8, color=COR["Disponibilidade"])))
+    fig.add_trace(go.Scatter(x=tch_reta[dentro], y=grade[dentro], mode="lines", name="Reta de regressão",
+                             line=dict(color=COR["Desempenho"], width=3)))
+    fig.add_trace(go.Scatter(x=tch_reta[~dentro], y=grade[~dentro], mode="markers", name="Extensão da reta (fora de 11–16%)",
+                             marker=dict(size=4, color=COR["Desempenho"]), hoverinfo="skip"))
+    extra = diario[diario["fibra_extrapolada"] & (diario["regime_dia"] == "convencional")]
+    if not extra.empty:
+        fig.add_trace(go.Scatter(x=extra["tch_ref"], y=extra["fibra_usada"], mode="markers", name="Dias extrapolados",
+                                 marker=dict(size=9, symbol="diamond-open", color="#00CC96")))
+    sinal = "−" if reta["b"] < 0 else "+"
+    fig.add_annotation(
+        xref="paper", yref="paper", x=0.98, y=0.98, showarrow=False, align="right",
+        text=f"TCH = {fmt(reta['a'], 1)} {sinal} {fmt(abs(reta['b']), 2)} × fibra<br>r² = {fmt(reta['r2'], 4)}",
+        bgcolor="rgba(255,255,255,0.7)", font=dict(color="black"),
+    )
+    fig.update_layout(title="Fibra (% cana) em Função do TCH - Convencional", xaxis_title="TCH (t/h)",
+                      yaxis_title="Fibra (% cana)", legend=dict(orientation="h"))
     mostrar(fig)
 
 with l5c1:
@@ -741,17 +962,17 @@ with l7c1:
         ]
         st.dataframe(df[colunas_dia], height=400, hide_index=True)
 
-        fibra_fora = diario[diario["fibra_fora_faixa"]]
+        fibra_fora = diario[diario["fibra_fora_faixa"]].copy()
         st.subheader(f"Dias com Fibra Fora de 11% a 16% ({fmt(len(fibra_fora), 0)})")
         if fibra_fora.empty:
             st.info("Nenhum dia com fibra fora da faixa de 11% a 16%.")
         else:
             st.caption("Considera toda a base, sem os filtros da página.")
+            fibra_fora["Tratamento"] = np.where(fibra_fora["fibra_descartada"], "Descartada (impossível)", "Extrapolada pela reta")
             st.dataframe(
-                fibra_fora[["Data", "fibra_pct", "fibra_grade", "regime_dia", "tch_ref", "cana_t", "aproveit_moagem_pct"]]
-                .rename(columns={"fibra_pct": "Fibra informada (%)", "fibra_grade": "Fibra usada na tabela (%)",
-                                 "regime_dia": "Regime", "tch_ref": "TCH ref (t/h)", "cana_t": "Cana moída (t)",
-                                 "aproveit_moagem_pct": "Aproveitamento (%)"}),
+                fibra_fora[["Data", "fibra_pct", "fibra_usada", "Tratamento", "regime_dia", "tch_ref", "cana_t"]]
+                .rename(columns={"fibra_pct": "Fibra informada (%)", "fibra_usada": "Fibra usada (%)",
+                                 "regime_dia": "Regime", "tch_ref": "TCH ref (t/h)", "cana_t": "Cana moída (t)"}),
                 hide_index=True, height=300,
             )
 
@@ -767,11 +988,12 @@ with l7c1:
             passos = [
                 ("Cana moída (t)", fmt(x["cana_t"], 2)),
                 ("Aproveitamento do tempo de moagem 10884 (%)", fmt(x["aproveit_moagem_pct"], 2)),
+                ("Horas de moagem = aproveitamento × 24 (h)", fmt(x["tempo_moagem_h"], 3)),
+                ("Horas consideradas no dia (h)", fmt(x["tempo_programado_h"], 3)),
                 ("Disponibilidade D do dia", fmt(x["D"], 4)),
-                ("Horas de moagem = D × 24 (h)", fmt(x["tempo_moagem_h"], 3)),
                 ("Regime do dia", str(x["regime_dia"])),
                 ("Fibra informada 211 (%)", fmt(x["fibra_pct"], 4)),
-                ("Fibra usada / arredondada a 0,25 e limitada a 11-16 (%)", f"{fmt(x['fibra_usada'], 4)} / {fmt(x['fibra_grade'], 2)}"),
+                ("Fibra usada (%)", fmt(x["fibra_usada"], 4) + (" (informada descartada)" if x["fibra_descartada"] else "")),
                 ("TCH de referência (t/h)", fmt(x["tch_ref"], 1)),
                 ("Horas usadas no desempenho (h)", fmt(x["horas_p_h"], 3)),
                 ("Capacidade teórica = horas × TCH ref (t)", fmt(x["horas_p_h"] * x["tch_ref"], 1)),
