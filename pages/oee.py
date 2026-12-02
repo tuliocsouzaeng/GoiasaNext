@@ -208,6 +208,27 @@ def disponibilidade_por(disp_f: pd.DataFrame, falhas_f: pd.DataFrame, chave: str
     return t
 
 
+def intervalos_entre_falhas(disp_f: pd.DataFrame, falhas_f: pd.DataFrame) -> np.ndarray:
+    """Horas OPERADAS entre falhas consecutivas (a 1ª conta desde o início do recorte).
+    A posição da falha dentro do dia é proporcional à hora de início (as horas operadas são diárias)."""
+    if falhas_f.empty or disp_f.empty:
+        return np.array([], dtype=float)
+    dd = disp_f.sort_values("Data")
+    datas = dd["Data"].to_numpy(dtype="datetime64[ns]")
+    ho = dd["HORAS_OPERADAS"].to_numpy(dtype=float)
+    acumulado = np.cumsum(ho)
+    f = falhas_f.sort_values("INICIO")
+    inicio = f["INICIO"].to_numpy(dtype="datetime64[ns]")
+    dia = f["INICIO"].dt.normalize().to_numpy(dtype="datetime64[ns]")
+    idx = np.searchsorted(datas, dia, side="left")
+    antes = np.where(idx > 0, acumulado[np.maximum(idx - 1, 0)], 0.0)
+    idx_c = np.minimum(idx, len(datas) - 1)
+    no_dia = (idx < len(datas)) & (datas[idx_c] == dia)
+    fracao_dia = (inicio - dia) / np.timedelta64(24, "h")
+    t = antes + fracao_dia * np.where(no_dia, ho[idx_c], 0.0)
+    return np.diff(np.concatenate([[0.0], t]))
+
+
 # ------------------------- Preparação da base --------------------------------
 
 def padronizar_colunas(df: pd.DataFrame) -> pd.DataFrame:
@@ -783,6 +804,35 @@ por_regime = consolidar_por(df, "regime_dia", meta_ef, disponibilidade_por(disp_
 COR = {"Disponibilidade": "#636EFA", "Desempenho": "#EF553B", "Qualidade": "#00CC96", "OEE": "#AB63FA"}
 
 
+def histograma_referencias(valores, rotulo_x, media):
+    """Histograma com linhas de média, mediana e percentil 90 (os valores aparecem na legenda)."""
+    v = np.asarray(valores, dtype=float)
+    v = v[~np.isnan(v)]
+    if len(v) < 5:
+        st.info("Poucas ocorrências para montar o histograma.")
+        return
+    mediana, p90, corte = np.percentile(v, 50), np.percentile(v, 90), np.percentile(v, 99)
+    dentro = v[v <= corte]
+    contagem, bordas = np.histogram(dentro, bins=40, range=(0, corte))
+    centros = (bordas[:-1] + bordas[1:]) / 2
+    ymax = contagem.max() * 1.08
+    fig = go.Figure(go.Bar(
+        x=centros, y=contagem, width=(bordas[1] - bordas[0]) * 0.95, marker_color=COR["Disponibilidade"],
+        customdata=np.c_[bordas[:-1], bordas[1:]], showlegend=False,
+        hovertemplate="%{customdata[0]:.1f} a %{customdata[1]:.1f} h<br>%{y} ocorrências<extra></extra>",
+    ))
+    for nome, valor, cor, tracado in [("Média", media, "#EF553B", "dash"), ("Mediana", mediana, "#00CC96", "dot"),
+                                      ("P90", p90, "#FFA15A", "dashdot")]:
+        fig.add_trace(go.Scatter(x=[valor, valor], y=[0, ymax], mode="lines", name=f"{nome}: {fmt(valor, 1)} h",
+                                 line=dict(color=cor, dash=tracado, width=3)))
+    fig.update_xaxes(range=[0, max(corte, media * 1.05)])
+    fig.update_layout(xaxis_title=rotulo_x, yaxis_title="Ocorrências")
+    mostrar(fig, 340)
+    fora = len(v) - len(dentro)
+    if fora > 0:
+        st.caption(f"{fora} ocorrência(s) acima de {fmt(corte, 0)} h (percentil 99) ficam fora do gráfico, mas entram nas estatísticas.")
+
+
 def pp(valor_pp):
     """+1,3 pp / -4,0 pp (sinal ASCII para o st.metric colorir a variação)."""
     if valor_pp is None or pd.isna(valor_pp):
@@ -952,6 +1002,13 @@ with aba_d:
     c2.metric("MTTR", fmt(d_tot["MTTR"], 2, " h"))
     c3.metric("Horas operadas", fmt(d_tot["horas_operadas"], 0, " h"))
     c4.metric("Horas de parada", fmt(d_tot["horas_parada"], 0, " h"), help=f"{fmt(d_tot['n_falhas'], 0)} falhas")
+    hc1, hc2 = st.columns(2)
+    with hc1:
+        st.markdown("##### Tempo operado entre falhas")
+        histograma_referencias(intervalos_entre_falhas(disp_f, falhas_f), "Horas operadas entre falhas", d_tot["MTBF"])
+    with hc2:
+        st.markdown("##### Duração das paradas")
+        histograma_referencias(falhas_f["DURACAO_H"], "Duração da parada (h)", d_tot["MTTR"])
 
 with aba_p:
     c1, c2, c3, c4 = st.columns(4)
