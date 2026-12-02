@@ -535,10 +535,14 @@ def pct(valor, casas=1):
     return fmt(None if valor is None or pd.isna(valor) else valor * 100, casas, "%")
 
 
-def mostrar(fig):
-    """Gráficos com separadores brasileiros (decimal = vírgula, milhar = ponto)."""
-    fig.update_layout(separators=",.")
-    st.plotly_chart(fig, use_container_width=True)
+def mostrar(fig, altura=380):
+    """Gráficos com separadores brasileiros e visual enxuto (títulos ficam fora da figura)."""
+    fig.update_layout(separators=",.", height=altura, margin=dict(t=20, b=10, l=10, r=10), title=None,
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0))
+    try:
+        st.plotly_chart(fig, width="stretch")
+    except TypeError:                      # versões antigas do Streamlit
+        st.plotly_chart(fig, use_container_width=True)
 
 
 def _parse_data(serie):
@@ -661,32 +665,49 @@ disp = _chaves_tempo(carregar_disponibilidade(), "Data")
 paradas = _chaves_tempo(carregar_paradas(), "DATA_CONVERTIDA")
 
 
+# _________________________ Estilo e cabeçalho _____________________________
+
+st.markdown("""
+<style>
+[data-testid="stMetricValue"] { font-size: 2.2rem; font-weight: 700; }
+[data-testid="stMetricLabel"] p { font-size: 0.95rem; opacity: 0.8; }
+.historia { border-left: 6px solid #AB63FA; background: rgba(171,99,250,0.08);
+            padding: 0.8rem 1.1rem; border-radius: 0 10px 10px 0; margin: 0.4rem 0 1.2rem 0; line-height: 1.75; }
+.historia .destaque { font-size: 1.3rem; font-weight: 600; }
+.contexto { opacity: 0.65; font-size: 0.9rem; margin-bottom: 0.6rem; }
+</style>
+""", unsafe_allow_html=True)
+
+st.title("OEE - Overall Equipment Effectiveness")
+contexto_ph = st.empty()
+avisos_ph = st.container()
+
+
 # _________________________ Aplicação de Filtros _____________________________
 
 data_min = min(base["Data"].min(), disp["Data"].min(), paradas["DATA_CONVERTIDA"].min()).date()
 data_max = max(base["Data"].max(), disp["Data"].max(), paradas["DATA_CONVERTIDA"].max()).date()
 safras_disponiveis = sorted(set(base["Data"].apply(classificar_safra)) | set(disp["SAFRA"]) | set(paradas["SAFRA"]))
 
-with st.expander("Abrir Filtros"):
-    safra_selecionada = st.multiselect("Selecione a Safra", safras_disponiveis)
-    regime_selecionado = st.selectbox(
-        "Regime de produção (dia)", ["Todos", "Convencional", "Orgânico"]
-    )
+with st.expander("Filtros"):
+    safra_selecionada = st.multiselect("Safra", safras_disponiveis)
+    regime_selecionado = st.selectbox("Regime de produção (dia)", ["Todos", "Convencional", "Orgânico"])
     paradas_label = st.selectbox(
         "Paradas consideradas na disponibilidade",
         ["Todas as paradas", "Somente paradas da indústria", "Somente paradas da agrícola"],
+    )
+    periodo = st.date_input("Período", value=(data_min, data_max), min_value=data_min, max_value=data_max)
+
+with st.expander("Parâmetros de cálculo (avançado)"):
+    meta_oee_pct = st.number_input("Meta de OEE (%)", min_value=1.0, max_value=100.0, value=85.0, step=1.0, format="%.0f")
+    meta_ef = st.number_input(
+        "Meta de Eficiência Global (referência de Qualidade)",
+        min_value=0.50, max_value=1.00, value=META_EFICIENCIA_GLOBAL, step=0.01, format="%.2f",
     )
     incluir_programadas = st.checkbox("Incluir paradas programadas como falha", value=False)
     ref_org_label = st.selectbox(
         "Referência do desempenho no orgânico",
         ["Recorde de moagem do orgânico", "Mesmo TCH do açúcar convencional"],
-    )
-    periodo = st.date_input(
-        "Período", value=(data_min, data_max), min_value=data_min, max_value=data_max
-    )
-    meta_ef = st.number_input(
-        "Meta de Eficiência Global (referência de Qualidade)",
-        min_value=0.50, max_value=1.00, value=META_EFICIENCIA_GLOBAL, step=0.01, format="%.2f",
     )
     p_max = st.number_input(
         "Descartar do Desempenho dias acima de (× a referência; 0 = não descartar)",
@@ -699,12 +720,12 @@ with st.expander("Abrir Filtros"):
     zero_nao_informado = st.checkbox(
         "Tratar % de açúcar igual a 0 (com produção) como não informado", value=False
     )
-    agrupamento = st.selectbox("Agrupar evolução por", ["Mês", "Semana", "Safra", "Dia"], index=2)
 
 if len(periodo) == 2:
     data_inicial, data_final = periodo
 else:
     data_inicial, data_final = data_min, data_max
+meta_oee = meta_oee_pct / 100.0
 
 # O regime e o TCH são calculados sobre a base completa (herança de regime/fibra entre dias),
 # e só depois filtrados.
@@ -729,245 +750,288 @@ D_dia = disponibilidade_por(disp, falhas_base, "Data")["D"]
 diario["D"] = diario["Data"].map(D_dia)
 diario["OEE"] = diario["D"] * diario["P"] * diario["Q"]
 
-df = diario[(diario["Data"] >= pd.Timestamp(data_inicial)) & (diario["Data"] <= pd.Timestamp(data_final))]
-if safra_selecionada:
-    df = df[df["SAFRA"].isin(safra_selecionada)]
-if regime_selecionado != "Todos":
-    alvo = {"Convencional": "convencional", "Orgânico": "organico"}[regime_selecionado]
-    df = df[df["regime_dia"] == alvo]
+
+def recortar(safras):
+    """Aplica período, safra e regime (mesmos filtros do MTBF para a disponibilidade)."""
+    ini, fim = pd.Timestamp(data_inicial), pd.Timestamp(data_final)
+    d_ = diario[(diario["Data"] >= ini) & (diario["Data"] <= fim)]
+    dp_ = disp[(disp["Data"] >= ini) & (disp["Data"] <= fim)]
+    f_ = falhas_base[(falhas_base["Data"] >= ini) & (falhas_base["Data"] <= fim)]
+    if safras:
+        d_, dp_, f_ = d_[d_["SAFRA"].isin(safras)], dp_[dp_["SAFRA"].isin(safras)], f_[f_["SAFRA"].isin(safras)]
+    if regime_selecionado != "Todos":
+        alvo = {"Convencional": "convencional", "Orgânico": "organico"}[regime_selecionado]
+        d_ = d_[d_["regime_dia"] == alvo]
+        datas = set(d_["Data"])
+        dp_, f_ = dp_[dp_["Data"].isin(datas)], f_[f_["Data"].isin(datas)]
+    return d_, dp_, f_
 
 
-# _______________ Geração de Informações ________________________
+df, disp_f, falhas_f = recortar(safra_selecionada)
+df_ctx, disp_ctx, falhas_ctx = recortar([])          # mesmo recorte, sem o filtro de safra (para comparar safras)
+
+with avisos_ph:
+    for aviso in avisos_escala + validar_escalas(diario):
+        st.warning(aviso)
 
 if df.empty:
-    st.title("OEE - Overall Equipment Effectiveness")
     st.info("Sem dados para os filtros selecionados.")
     st.stop()
 
-# Mesmos filtros do MTBF: período e safra (disponibilidade pela data do dia; falhas pela data de início)
-disp_f = disp[(disp["Data"] >= pd.Timestamp(data_inicial)) & (disp["Data"] <= pd.Timestamp(data_final))]
-falhas_f = falhas_base[(falhas_base["Data"] >= pd.Timestamp(data_inicial)) & (falhas_base["Data"] <= pd.Timestamp(data_final))]
-if safra_selecionada:
-    disp_f = disp_f[disp_f["SAFRA"].isin(safra_selecionada)]
-    falhas_f = falhas_f[falhas_f["SAFRA"].isin(safra_selecionada)]
-if regime_selecionado != "Todos":
-    datas_regime = set(df["Data"])
-    disp_f = disp_f[disp_f["Data"].isin(datas_regime)]
-    falhas_f = falhas_f[falhas_f["Data"].isin(datas_regime)]
-
 d_tot = disponibilidade_inerente(disp_f["HORAS_OPERADAS"].sum(), falhas_f["DURACAO_H"].sum(), len(falhas_f))
 res = consolidar(df, meta_ef, d_tot["D"])
-
-chave = {"Mês": "MES", "Semana": "SEMANA", "Safra": "SAFRA", "Dia": "Data"}[agrupamento]
-evolucao = consolidar_por(df, chave, meta_ef, disponibilidade_por(disp_f, falhas_f, chave)["D"])
-if chave == "MES":
-    evolucao["Período"] = evolucao[chave].dt.strftime("%m/%Y")
-elif chave == "SEMANA":
-    evolucao["Período"] = evolucao[chave].dt.strftime("%d/%m/%Y")
-elif chave == "Data":
-    evolucao["Período"] = evolucao[chave].dt.strftime("%d/%m/%Y")
-else:
-    evolucao["Período"] = evolucao[chave]
-
 por_safra = consolidar_por(df, "SAFRA", meta_ef, disponibilidade_por(disp_f, falhas_f, "SAFRA")["D"])
+por_safra_ctx = consolidar_por(df_ctx, "SAFRA", meta_ef, disponibilidade_por(disp_ctx, falhas_ctx, "SAFRA")["D"])
 por_regime = consolidar_por(df, "regime_dia", meta_ef, disponibilidade_por(disp_f, falhas_f, "regime_dia")["D"])
 
 COR = {"Disponibilidade": "#636EFA", "Desempenho": "#EF553B", "Qualidade": "#00CC96", "OEE": "#AB63FA"}
 
 
-# _________________ Criação da Página ___________________________
-st.title("OEE - Overall Equipment Effectiveness")
-
-for aviso in avisos_escala + validar_escalas(diario):
-    st.warning(aviso)
-
-l1c1, l1c2, l1c3, l1c4 = st.columns(4)
-l2c1, l2c2, l2c3, l2c4 = st.columns(4)
-l2bc1, l2bc2, l2bc3, l2bc4 = st.columns(4)
-l3c1 = st.columns(1)[0]
-l4c2 = st.columns(1)[0]
-l4dc1 = st.columns(1)[0]
-l5c1 = st.columns(1)[0]
-l6c1, l6c2 = st.columns(2)
-l7c1 = st.columns(1)[0]
+def pp(valor_pp):
+    """+1,3 pp / -4,0 pp (sinal ASCII para o st.metric colorir a variação)."""
+    if valor_pp is None or pd.isna(valor_pp):
+        return None
+    return f"{'+' if valor_pp >= 0 else '-'}{fmt(abs(valor_pp), 1)} pp"
 
 
-# __________________ Visualização das Informações ______________
+with contexto_ph:
+    txt_safra = ", ".join(safra_selecionada) if safra_selecionada else "todas as safras"
+    txt_regime = "todos os regimes" if regime_selecionado == "Todos" else f"regime {regime_selecionado.lower()}"
+    st.markdown(
+        f'<div class="contexto">{txt_safra} · {txt_regime} · '
+        f'{pd.Timestamp(data_inicial).strftime("%d/%m/%Y")} a {pd.Timestamp(data_final).strftime("%d/%m/%Y")} · '
+        f'{paradas_label.lower()}</div>',
+        unsafe_allow_html=True,
+    )
 
-with l1c1:
-    st.metric("OEE", pct(res["OEE"]))
-    with st.popover("Como é calculado?"):
-        st.write("""
-        OEE = Disponibilidade × Desempenho × Qualidade
 
-        Cada pilar é calculado com os **totais do período** (nunca com a média dos percentuais diários).
-        """)
+# _________________ A história: o que a gerência precisa saber ___________________
 
-with l1c2:
-    st.metric("Disponibilidade (D)", pct(res["D"], 2))
-    st.caption(f"MTBF {fmt(d_tot['MTBF'], 2)} h | MTTR {fmt(d_tot['MTTR'], 2)} h | {fmt(d_tot['n_falhas'], 0)} falhas")
-    st.caption(f"{fmt(d_tot['horas_operadas'], 0)} h operadas | {fmt(d_tot['horas_parada'], 0)} h de parada")
-    with st.popover("Como é calculada?"):
-        st.write("""
-        É a **Disponibilidade Inerente** da página de MTBF, com os mesmos dados e filtros:
+D_, P_, Q_, OEE_ = res["D"], res["P"], res["Q"], res["OEE"]
+perdas = {
+    "Disponibilidade": (1 - D_) * 100,
+    "Desempenho": D_ * (1 - P_) * 100,
+    "Qualidade": D_ * P_ * (1 - Q_) * 100,
+} if not any(pd.isna(x) for x in (D_, P_, Q_)) else {}
 
-        D = MTBF ÷ (MTBF + MTTR) = Horas operadas ÷ (Horas operadas + Horas de parada)
+linhas_historia = []
+if not pd.isna(OEE_):
+    gap = (OEE_ - meta_oee) * 100
+    linhas_historia.append(
+        f'<span class="destaque">OEE de {pct(OEE_)}</span> - {fmt(abs(gap), 1)} pp '
+        f'{"acima" if gap >= 0 else "abaixo"} da meta de {fmt(meta_oee_pct, 0)}%.'
+    )
+if perdas:
+    maior = max(perdas, key=perdas.get)
+    linhas_historia.append(
+        f'A maior perda está em <b>{maior}</b>: {fmt(perdas[maior], 1)} pp dos {fmt(sum(perdas.values()), 1)} pp '
+        "que faltam para 100%."
+    )
+ps = por_safra_ctx.dropna(subset=["OEE"]).sort_values("SAFRA")
+if len(ps) >= 2:
+    ult, ant = ps.iloc[-1], ps.iloc[-2]
+    delta = (ult["OEE"] - ant["OEE"]) * 100
+    linhas_historia.append(
+        f'<b>{ult["SAFRA"]}</b> fechou em {pct(ult["OEE"])}, {pp(delta)} em relação à <b>{ant["SAFRA"]}</b> ({pct(ant["OEE"])}).'
+    )
+if linhas_historia:
+    st.markdown('<div class="historia">' + "<br>".join(linhas_historia) + "</div>", unsafe_allow_html=True)
 
-        - Horas operadas = Σ (dias efetivos de moagem × 24) da planilha Disponibilidade.
-        - Horas de parada = Σ duração (fim − início) das paradas da planilha de Paradas, pelo dia de início.
-        - Paradas programadas não contam como falha, a menos que o filtro seja marcado.
 
-        **Paradas consideradas** (filtro):
-        - Todas as paradas.
-        - Somente indústria: exclui clima, incêndio acidental, Frente de Colheita e área Agrícola
-          (equivale a "Excluir paradas externas" do MTBF).
-        - Somente agrícola: conta apenas essas paradas.
-        """)
+# _________________ Os 4 números que importam ___________________
 
-with l1c3:
-    st.metric("Desempenho (P)", pct(res["P"]))
-    cap_txt = f"TCH real {fmt(res['tch_real'], 1)} t/h × referência {fmt(res['tch_ref'], 1)} t/h"
-    if res["dias_p_descartados"] > 0:
-        cap_txt += f" | {res['dias_p_descartados']} dia(s) descartado(s) como erro de dado"
-    st.caption(cap_txt)
-    with st.popover("Como é calculado?"):
-        st.write(f"""
-        P = Σ cana moída ÷ Σ (horas de moagem × TCH de referência do dia)
+h1, h2, h3, h4 = st.columns([1.35, 1, 1, 1])
 
-        Horas de moagem = Aproveitamento do tempo de moagem (2015 10884) × 24 h.
-        Dias com tempo de moagem zero ficam fora do cálculo de P.
+with h1:
+    with st.container(border=True):
+        st.metric("OEE", pct(OEE_),
+                  delta=(pp((OEE_ - meta_oee) * 100) + f" vs meta de {fmt(meta_oee_pct, 0)}%") if not pd.isna(OEE_) else None)
+        with st.popover("ⓘ"):
+            st.write("""
+            OEE = Disponibilidade × Desempenho × Qualidade
 
-        **TCH de referência**
-        - Convencional: equação da reta ajustada à tabela de capacidade,
-          TCH = {fmt(RETA_TCH_CONVENCIONAL['a'], 1)} {'−' if RETA_TCH_CONVENCIONAL['b'] < 0 else '+'} {fmt(abs(RETA_TCH_CONVENCIONAL['b']), 2)} × fibra (r² = {fmt(RETA_TCH_CONVENCIONAL['r2'], 4)}).
-          Vale também acima de 16% e abaixo de 11%. Fibra impossível (fora de {FIBRA_PLAUSIVEL_MIN:g}% a {FIBRA_PLAUSIVEL_MAX:g}%) é descartada
-          e vale a última fibra válida.
-        - Orgânico: {"recorde de moagem do orgânico nos dados (" + fmt(recorde["tch"], 1) + " t/h)" if ref_org == REF_ORG_RECORDE else "o mesmo TCH do convencional (pela reta)"}.
+            Cada pilar é calculado com os **totais do período** (nunca com a média dos percentuais diários).
+            """)
 
-        Cada dia tem um único regime, definido por 2015 12723 (açúcar convencional, sc 50 kg):
-        - 12723 = 0 -> dia orgânico.
-        - 12723 igual ao açúcar total do dia -> dia convencional.
-        - 12723 menor que o açúcar total, ou 1 a 2 dias isolados entre dias orgânicos -> dia orgânico;
-          o valor de 12723 é açúcar orgânico desviado.
-        Dias sem açúcar (só etanol) herdam o regime do dia anterior.
+with h2:
+    with st.container(border=True):
+        st.metric("Disponibilidade", pct(D_, 2))
+        st.caption(f"MTBF {fmt(d_tot['MTBF'], 1)} h · MTTR {fmt(d_tot['MTTR'], 2)} h")
+        with st.popover("ⓘ"):
+            st.write("""
+            É a **Disponibilidade Inerente** da página de MTBF, com os mesmos dados e filtros:
 
-        P pode passar de 100% em dias de pico. Só são descartados dias acima do limite configurado nos filtros.
-        """)
+            D = MTBF ÷ (MTBF + MTTR) = Horas operadas ÷ (Horas operadas + Horas de parada)
 
-with l1c4:
-    st.metric("Qualidade (Q)", pct(res["Q"]))
-    st.caption(f"Q global {pct(res['q_global'])} × Conformidade {pct(res['q_conformidade'])}")
-    with st.popover("Como é calculada?"):
-        st.write(f"""
-        Q = Q global × Q conformidade
+            - Horas operadas = Σ (dias efetivos de moagem × 24) da planilha Disponibilidade.
+            - Horas de parada = Σ duração das paradas (fim − início), pelo dia de início.
+            - Paradas programadas não contam como falha, a menos que o filtro seja marcado.
 
-        **Q global** = Eficiência global ponderada pela cana moída ÷ meta ({fmt(meta_ef * 100, 0)}%), limitada a 100%.
+            **Paradas consideradas**: todas; somente indústria (exclui clima, incêndio acidental,
+            Frente de Colheita e área Agrícola, como "Excluir paradas externas" do MTBF); ou somente agrícola.
+            """)
 
-        **Q conformidade** = média de Q açúcar e Q etanol, ponderada pelos volumes (açúcar em t, etanol em m³).
-        - Q açúcar = % de açúcar especificado (2015 13416 no convencional e 2015 18019 no orgânico), ponderado pela produção de cada regime.
-        - Q etanol = 1 − etanol reclassificado ÷ etanol produzido.
-        """)
+with h3:
+    with st.container(border=True):
+        st.metric("Desempenho", pct(P_))
+        st.caption(f"TCH {fmt(res['tch_real'], 0)} t/h de {fmt(res['tch_ref'], 0)} t/h")
+        with st.popover("ⓘ"):
+            st.write(f"""
+            P = Σ cana moída ÷ Σ (horas de moagem × TCH de referência do dia)
 
-with l2c1:
-    st.metric("Cana moída", fmt(res["cana_t"], 0, " t"))
-    st.caption(f"{res['dias']} dias na seleção")
+            Horas de moagem = Aproveitamento do tempo de moagem (2015 10884) × 24 h.
+            Dias com tempo de moagem zero ficam fora do cálculo de P.
 
-with l2c2:
-    st.metric("Q global", pct(res["q_global"]))
-    st.caption(f"Eficiência global ponderada: {fmt(res['ef_global_pond_pct'], 1)}%")
+            **TCH de referência**
+            - Convencional: equação da reta ajustada à tabela de capacidade,
+              TCH = {fmt(RETA_TCH_CONVENCIONAL['a'], 1)} {'−' if RETA_TCH_CONVENCIONAL['b'] < 0 else '+'} {fmt(abs(RETA_TCH_CONVENCIONAL['b']), 2)} × fibra (r² = {fmt(RETA_TCH_CONVENCIONAL['r2'], 4)}).
+              Fibra impossível (fora de {FIBRA_PLAUSIVEL_MIN:g}% a {FIBRA_PLAUSIVEL_MAX:g}%) é descartada e vale a última fibra válida.
+            - Orgânico: {"recorde de moagem do orgânico nos dados (" + fmt(recorde["tch"], 1) + " t/h)" if ref_org == REF_ORG_RECORDE else "o mesmo TCH do convencional (pela reta)"}.
 
-with l2c3:
-    st.metric("Q açúcar | Q etanol", f"{pct(res['q_acucar'])} | {pct(res['q_etanol'])}")
-    st.caption(f"{fmt(res['acucar_t'], 0)} t de açúcar e {fmt(res['etanol_m3'], 0)} m³ de etanol")
+            Cada dia tem um único regime, definido por 2015 12723 (açúcar convencional, sc 50 kg):
+            - 12723 = 0 -> dia orgânico.
+            - 12723 igual ao açúcar total do dia -> dia convencional.
+            - 12723 menor que o açúcar total, ou 1 a 2 dias isolados entre dias orgânicos -> dia orgânico;
+              o valor de 12723 é açúcar orgânico desviado.
+            Dias sem açúcar (só etanol) herdam o regime do dia anterior.
 
-with l2c4:
-    st.metric("Dias com P acima de 100%", fmt(res["dias_p_maior_1"], 0))
-    st.caption("Dias pontuais de pico; contam normalmente no período.")
+            P pode passar de 100% em dias de pico. Só são descartados dias acima do limite configurado.
+            """)
 
-with l2bc1:
-    st.metric("Dias Convencional | Orgânico", f"{fmt(res['dias_conv'], 0)} | {fmt(res['dias_org'], 0)}")
-    st.caption("Um regime por dia; dias só de etanol herdam o regime anterior.")
+with h4:
+    with st.container(border=True):
+        st.metric("Qualidade", pct(Q_))
+        st.caption(f"Q global {pct(res['q_global'], 0)} × conformidade {pct(res['q_conformidade'], 0)}")
+        with st.popover("ⓘ"):
+            st.write(f"""
+            Q = Q global × Q conformidade
 
-with l2bc2:
-    pct_desvio = res["desvio_org_t"] / res["acucar_org_t"] if res["acucar_org_t"] > 0 else None
-    st.metric("Açúcar Orgânico Desviado", fmt(res["desvio_org_t"], 0, " t"))
-    st.caption(f"{pct(pct_desvio)} do açúcar dos dias orgânicos ({fmt(res['acucar_org_t'], 0)} t)")
-    with st.popover("Como é identificado?"):
-        st.write("""
-        Em dia orgânico não se produz convencional. Quando 2015 12723 vem diferente de zero
-        durante a campanha orgânica, esse valor é açúcar orgânico que sofreu desvio e não pôde
-        ser classificado como orgânico. É informado para diagnóstico; a perda de qualidade
-        entra em Q pelo % de açúcar especificado (2015 18019 / 13416).
-        """)
+            **Q global** = Eficiência global ponderada pela cana moída ÷ meta ({fmt(meta_ef * 100, 0)}%), limitada a 100%.
 
-with l2bc3:
-    st.metric("Dias de Desvio Isolado", fmt(res["dias_desvio_isolado"], 0))
-    st.caption("Dias 100% 'convencionais' entre dias orgânicos, tratados como orgânico desviado.")
+            **Q conformidade** = média de Q açúcar e Q etanol, ponderada pelos volumes (açúcar em t, etanol em m³).
+            - Q açúcar = % de açúcar especificado do regime do dia (2015 13416 convencional, 2015 18019 orgânico).
+            - Q etanol = 1 − etanol reclassificado ÷ etanol produzido.
+            """)
 
-with l2bc4:
-    st.metric("Recorde de Moagem Orgânico", fmt(recorde["tch"], 1, " t/h"))
-    if recorde["data"] is not None:
-        st.caption(
-            f"em {recorde['data'].strftime('%d/%m/%Y')} (dias com {HORAS_MIN_RECORDE:g} h ou mais). "
-            + ("É a referência do orgânico." if ref_org == REF_ORG_RECORDE else "Não está sendo usado como referência.")
-        )
 
-with l3c1:
-    ev = evolucao.copy()
+# _________________ Evolução e onde perdemos ___________________
+
+col_ev, col_wf = st.columns([3, 2])
+
+with col_ev:
+    st.markdown("#### Como o OEE evoluiu")
+    agrupamento = st.radio("Agrupar por", ["Safra", "Mês", "Semana", "Dia"], horizontal=True,
+                           label_visibility="collapsed")
+    chave = {"Mês": "MES", "Semana": "SEMANA", "Safra": "SAFRA", "Dia": "Data"}[agrupamento]
+    evolucao = consolidar_por(df, chave, meta_ef, disponibilidade_por(disp_f, falhas_f, chave)["D"])
+    if chave in ("MES", "SEMANA", "Data"):
+        evolucao["Período"] = evolucao[chave].dt.strftime("%m/%Y" if chave == "MES" else "%d/%m/%Y")
+    else:
+        evolucao["Período"] = evolucao[chave]
+
     fig = go.Figure()
     for nome, col in [("OEE", "OEE"), ("Disponibilidade", "D"), ("Desempenho", "P"), ("Qualidade", "Q")]:
         fig.add_bar(
-            x=ev["Período"], y=ev[col] * 100, name=nome, marker_color=COR[nome],
-            text=[fmt(v * 100, 1) for v in ev[col]] if len(ev) <= 14 else None,
+            x=evolucao["Período"], y=evolucao[col] * 100, name=nome, marker_color=COR[nome],
+            text=[fmt(v * 100, 1) for v in evolucao[col]] if len(evolucao) <= 14 else None,
             textposition="outside",
-            visible=True if nome == "OEE" else "legendonly",   # demais pilares: clicar na legenda
+            visible=True if nome == "OEE" else "legendonly",
         )
-    fig.update_layout(
-        title=f"Pilares do OEE (por {agrupamento.lower()})", barmode="group",
-        yaxis_title="%", xaxis_title=agrupamento, legend=dict(orientation="h"),
-    )
+    fig.add_hline(y=meta_oee_pct, line_dash="dot", line_color="gray",
+                  annotation_text=f"Meta {fmt(meta_oee_pct, 0)}%", annotation_position="top left")
+    fig.update_layout(barmode="group", yaxis_title="%", xaxis_title=None)
     fig.update_xaxes(type="category")
-    mostrar(fig)
+    mostrar(fig, 400)
+    st.caption("Clique na legenda para ver Disponibilidade, Desempenho e Qualidade.")
 
-with l4c2:
+with col_wf:
+    st.markdown("#### Onde perdemos")
+    if perdas:
+        fig = go.Figure(go.Waterfall(
+            orientation="v",
+            measure=["absolute", "relative", "relative", "relative", "total"],
+            x=["Capacidade", "Disponibilidade", "Desempenho", "Qualidade", "OEE"],
+            y=[100, -perdas["Disponibilidade"], -perdas["Desempenho"], -perdas["Qualidade"], 0],
+            text=["100%"] + [("-" if v >= 0 else "+") + fmt(abs(v), 1) for v in perdas.values()] + [pct(OEE_)],
+            textposition="outside",
+            decreasing=dict(marker=dict(color="#EF553B")),
+            increasing=dict(marker=dict(color="#00CC96")),
+            totals=dict(marker=dict(color=COR["OEE"])),
+            connector=dict(line=dict(color="gray", dash="dot")),
+        ))
+        fig.update_layout(yaxis=dict(title="%", range=[0, 108]), showlegend=False)
+        mostrar(fig, 400)
+        st.caption("Cada barra vermelha é o quanto cada pilar tira do OEE, em pontos percentuais.")
+    else:
+        st.info("Sem dados suficientes para o gráfico.")
+
+
+# _________________ Aprofundar (um assunto por aba) ___________________
+
+st.markdown("#### Aprofundar")
+aba_d, aba_p, aba_q, aba_r, aba_t = st.tabs(
+    ["Disponibilidade", "Desempenho", "Qualidade", "Convencional × Orgânico", "Detalhes técnicos"]
+)
+
+with aba_d:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("MTBF", fmt(d_tot["MTBF"], 2, " h"))
+    c2.metric("MTTR", fmt(d_tot["MTTR"], 2, " h"))
+    c3.metric("Horas operadas", fmt(d_tot["horas_operadas"], 0, " h"))
+    c4.metric("Horas de parada", fmt(d_tot["horas_parada"], 0, " h"), help=f"{fmt(d_tot['n_falhas'], 0)} falhas")
+    st.caption("Mesma Disponibilidade Inerente da página de MTBF. Mude 'Paradas consideradas' nos filtros para separar indústria e agrícola.")
+
+with aba_p:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Desempenho", pct(P_))
+    c2.metric("TCH real", fmt(res["tch_real"], 1, " t/h"))
+    c3.metric("TCH de referência", fmt(res["tch_ref"], 1, " t/h"))
+    c4.metric("Dias com P acima de 100%", fmt(res["dias_p_maior_1"], 0),
+              help="Dias de pico; contam normalmente no período." + (
+                  f" {res['dias_p_descartados']} dia(s) descartado(s) como erro de dado." if res["dias_p_descartados"] else ""))
     tch = evolucao[["Período", "tch_real", "tch_ref"]]
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=tch["Período"], y=tch["tch_ref"], name="TCH de referência (máx. teórico)",
+    fig.add_trace(go.Scatter(x=tch["Período"], y=tch["tch_ref"], name="Referência (máximo teórico)",
                              mode="lines+markers", line=dict(dash="dash", color="gray")))
     fig.add_trace(go.Scatter(x=tch["Período"], y=tch["tch_real"], name="TCH real",
                              mode="lines+markers", line=dict(color=COR["Desempenho"])))
-    fig.update_layout(title=f"TCH Real × Referência (por {agrupamento.lower()})",
-                      yaxis_title="t/h", legend=dict(orientation="h"))
+    fig.update_layout(yaxis_title="t/h")
     fig.update_xaxes(type="category")
-    mostrar(fig)
+    mostrar(fig, 340)
+    with st.expander("Como o TCH de referência é definido"):
+        reta = RETA_TCH_CONVENCIONAL
+        grade = np.linspace(10.0, 18.0, 81)
+        tch_reta = reta["a"] + reta["b"] * grade
+        dentro = (grade >= FIBRA_MIN) & (grade <= FIBRA_MAX)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=reta["tch"], y=reta["fibras"], mode="markers", name="Tabela de capacidade (convencional)",
+                                 marker=dict(size=8, color=COR["Disponibilidade"])))
+        fig.add_trace(go.Scatter(x=tch_reta[dentro], y=grade[dentro], mode="lines", name="Reta de regressão",
+                                 line=dict(color=COR["Desempenho"], width=3)))
+        fig.add_trace(go.Scatter(x=tch_reta[~dentro], y=grade[~dentro], mode="markers", name="Extensão da reta (fora de 11–16%)",
+                                 marker=dict(size=4, color=COR["Desempenho"]), hoverinfo="skip"))
+        extra = diario[diario["fibra_extrapolada"] & (diario["regime_dia"] == "convencional")]
+        if not extra.empty:
+            fig.add_trace(go.Scatter(x=extra["tch_ref"], y=extra["fibra_usada"], mode="markers", name="Dias extrapolados",
+                                     marker=dict(size=9, symbol="diamond-open", color="#00CC96")))
+        sinal = "−" if reta["b"] < 0 else "+"
+        fig.add_annotation(
+            xref="paper", yref="paper", x=0.98, y=0.98, showarrow=False, align="right",
+            text=f"TCH = {fmt(reta['a'], 1)} {sinal} {fmt(abs(reta['b']), 2)} × fibra<br>r² = {fmt(reta['r2'], 4)}",
+            bgcolor="rgba(255,255,255,0.7)", font=dict(color="black"),
+        )
+        fig.update_layout(xaxis_title="TCH (t/h)", yaxis_title="Fibra (% cana)")
+        mostrar(fig, 360)
+        st.caption(
+            f"Orgânico: {'recorde de moagem de ' + fmt(recorde['tch'], 1) + ' t/h' + (' em ' + recorde['data'].strftime('%d/%m/%Y') if recorde['data'] is not None else '') if ref_org == REF_ORG_RECORDE else 'mesmo TCH do convencional (pela reta)'}."
+        )
 
-with l4dc1:
-    reta = RETA_TCH_CONVENCIONAL
-    grade = np.linspace(10.0, 18.0, 81)
-    tch_reta = reta["a"] + reta["b"] * grade
-    dentro = (grade >= FIBRA_MIN) & (grade <= FIBRA_MAX)
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=reta["tch"], y=reta["fibras"], mode="markers", name="Tabela de capacidade (convencional)",
-                             marker=dict(size=8, color=COR["Disponibilidade"])))
-    fig.add_trace(go.Scatter(x=tch_reta[dentro], y=grade[dentro], mode="lines", name="Reta de regressão",
-                             line=dict(color=COR["Desempenho"], width=3)))
-    fig.add_trace(go.Scatter(x=tch_reta[~dentro], y=grade[~dentro], mode="markers", name="Extensão da reta (fora de 11–16%)",
-                             marker=dict(size=4, color=COR["Desempenho"]), hoverinfo="skip"))
-    extra = diario[diario["fibra_extrapolada"] & (diario["regime_dia"] == "convencional")]
-    if not extra.empty:
-        fig.add_trace(go.Scatter(x=extra["tch_ref"], y=extra["fibra_usada"], mode="markers", name="Dias extrapolados",
-                                 marker=dict(size=9, symbol="diamond-open", color="#00CC96")))
-    sinal = "−" if reta["b"] < 0 else "+"
-    fig.add_annotation(
-        xref="paper", yref="paper", x=0.98, y=0.98, showarrow=False, align="right",
-        text=f"TCH = {fmt(reta['a'], 1)} {sinal} {fmt(abs(reta['b']), 2)} × fibra<br>r² = {fmt(reta['r2'], 4)}",
-        bgcolor="rgba(255,255,255,0.7)", font=dict(color="black"),
-    )
-    fig.update_layout(title="Fibra (% cana) em Função do TCH - Convencional", xaxis_title="TCH (t/h)",
-                      yaxis_title="Fibra (% cana)", legend=dict(orientation="h"))
-    mostrar(fig)
-
-with l5c1:
+with aba_q:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Qualidade", pct(Q_))
+    c2.metric("Q global", pct(res["q_global"]), help=f"Eficiência global ponderada: {fmt(res['ef_global_pond_pct'], 1)}%")
+    c3.metric("Q açúcar | Q etanol", f"{pct(res['q_acucar'])} | {pct(res['q_etanol'])}")
+    c4.metric("Volume", f"{fmt(res['acucar_t'], 0)} t | {fmt(res['etanol_m3'], 0)} m³", help="Açúcar | etanol")
     fig = go.Figure()
     for nome, col, cor in [("Q global", "q_global", "#00CC96"), ("Q açúcar", "q_acucar", "#FFA15A"),
                            ("Q etanol", "q_etanol", "#19D3F3"), ("Q conformidade", "q_conformidade", "#AB63FA")]:
@@ -976,96 +1040,101 @@ with l5c1:
             text=[fmt(v * 100, 1) for v in evolucao[col]] if len(evolucao) <= 14 else None,
             textposition="outside",
         )
-    fig.update_layout(title=f"Componentes da Qualidade (por {agrupamento.lower()})", barmode="group",
-                      yaxis_title="%", legend=dict(orientation="h"))
+    fig.update_layout(barmode="group", yaxis_title="%")
     fig.update_xaxes(type="category")
-    mostrar(fig)
+    mostrar(fig, 360)
 
-with l6c1:
-    if por_regime.empty:
-        st.info("Sem dados de regime na seleção.")
+with aba_r:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Dias Convencional | Orgânico", f"{fmt(res['dias_conv'], 0)} | {fmt(res['dias_org'], 0)}",
+              help="Um regime por dia; dias só de etanol herdam o regime anterior.")
+    pct_desvio = res["desvio_org_t"] / res["acucar_org_t"] if res["acucar_org_t"] > 0 else None
+    c2.metric("Açúcar orgânico desviado", fmt(res["desvio_org_t"], 0, " t"),
+              help=f"{pct(pct_desvio)} do açúcar dos dias orgânicos. Em dia orgânico não se produz convencional: "
+                   "o 12723 diferente de zero é orgânico que sofreu desvio.")
+    c3.metric("Dias de desvio isolado", fmt(res["dias_desvio_isolado"], 0),
+              help="Dias 100% 'convencionais' entre dias orgânicos, tratados como orgânico desviado.")
+    c4.metric("Recorde de moagem orgânico", fmt(recorde["tch"], 1, " t/h"),
+              help=(f"Em {recorde['data'].strftime('%d/%m/%Y')} (dias com {HORAS_MIN_RECORDE:g} h ou mais). "
+                    + ("É a referência do orgânico." if ref_org == REF_ORG_RECORDE else "Não está sendo usado como referência."))
+              if recorde["data"] is not None else None)
+    pr = por_regime.copy()
+    pr["Regime"] = pr["regime_dia"].map({"convencional": "Convencional", "organico": "Orgânico"})
+    fig = go.Figure()
+    for nome, col in [("OEE", "OEE"), ("Disponibilidade", "D"), ("Desempenho", "P"), ("Qualidade", "Q")]:
+        fig.add_bar(x=pr["Regime"], y=pr[col] * 100, name=nome, marker_color=COR[nome],
+                    text=[fmt(v * 100, 1) for v in pr[col]], textposition="outside")
+    fig.update_layout(barmode="group", yaxis_title="%")
+    mostrar(fig, 360)
+
+with aba_t:
+    aviso_fibra, info_fibra = avisos_fibra(diario)
+    fibra_fora = diario[diario["fibra_fora_faixa"]].copy()
+    st.subheader(f"Dias com Fibra Fora de 11% a 16% ({fmt(len(fibra_fora), 0)})")
+    if aviso_fibra:
+        st.warning(aviso_fibra)
+    if info_fibra:
+        st.info(info_fibra)
+    if fibra_fora.empty:
+        st.info("Nenhum dia com fibra fora da faixa de 11% a 16%.")
     else:
-        pr = por_regime.copy()
-        pr["Regime"] = pr["regime_dia"].map({"convencional": "Convencional", "organico": "Orgânico"})
-        fig = go.Figure()
-        for nome, col in [("Disponibilidade", "D"), ("Desempenho", "P"), ("Qualidade", "Q"), ("OEE", "OEE")]:
-            fig.add_bar(x=pr["Regime"], y=pr[col] * 100, name=nome, marker_color=COR[nome],
-                        text=[fmt(v * 100, 1) for v in pr[col]], textposition="outside")
-        fig.update_layout(title="OEE por Regime", barmode="group",
-                          yaxis_title="%", legend=dict(orientation="h"))
-        mostrar(fig)
-
-with l6c2:
-    validos = df[df["OEE"].notna() & (df["tempo_moagem_h"] >= 12)]
-    fig = px.histogram(validos, x=validos["OEE"] * 100, nbins=40,
-                       title="Distribuição do OEE Diário (dias com 12 h ou mais de moagem)",
-                       labels={"x": "OEE (%)"})
-    fig.update_layout(xaxis_title="OEE (%)", yaxis_title="Quantidade de dias")
-    mostrar(fig)
-
-with l7c1:
-    with st.expander("Mais Detalhes - Dados Brutos"):
-        st.subheader("Cálculo Diário do OEE")
-        colunas_dia = [
-            "Data", "regime_dia", "desvio_org_kg", "fibra_usada", "tch_ref", "tempo_moagem_h", "cana_t",
-            "D", "P", "q_global", "q_acucar", "q_etanol", "q_conformidade", "Q", "OEE",
-        ]
-        st.dataframe(df[colunas_dia], height=400, hide_index=True)
-
-        fibra_fora = diario[diario["fibra_fora_faixa"]].copy()
-        st.subheader(f"Dias com Fibra Fora de 11% a 16% ({fmt(len(fibra_fora), 0)})")
-        aviso_fibra, info_fibra = avisos_fibra(diario)
-        if aviso_fibra:
-            st.warning(aviso_fibra)
-        if info_fibra:
-            st.info(info_fibra)
-        if fibra_fora.empty:
-            st.info("Nenhum dia com fibra fora da faixa de 11% a 16%.")
-        else:
-            st.caption("Considera toda a base, sem os filtros da página.")
-            fibra_fora["Tratamento"] = np.where(fibra_fora["fibra_descartada"], "Descartada (impossível)", "Extrapolada pela reta")
-            st.dataframe(
-                fibra_fora[["Data", "fibra_pct", "fibra_usada", "Tratamento", "regime_dia", "tch_ref", "cana_t"]]
-                .rename(columns={"fibra_pct": "Fibra informada (%)", "fibra_usada": "Fibra usada (%)",
-                                 "regime_dia": "Regime", "tch_ref": "TCH ref (t/h)", "cana_t": "Cana moída (t)"}),
-                hide_index=True, height=300,
-            )
-
-        st.subheader("Auditar o Cálculo de um Dia")
-        dia_auditado = st.date_input(
-            "Dia", value=df["Data"].max().date(), min_value=data_min, max_value=data_max, key="dia_auditoria"
-        )
-        linha = diario[diario["Data"] == pd.Timestamp(dia_auditado)]
-        if linha.empty:
-            st.info("Dia sem registro na base.")
-        else:
-            x = linha.iloc[0]
-            passos = [
-                ("Cana moída (t)", fmt(x["cana_t"], 2)),
-                ("Aproveitamento do tempo de moagem 10884 (%)", fmt(x["aproveit_moagem_pct"], 2)),
-                ("Horas de moagem = aproveitamento × 24 (h)", fmt(x["tempo_moagem_h"], 3)),
-                ("Disponibilidade D do dia (inerente: HO ÷ (HO + horas de parada))", fmt(x["D"], 4)),
-                ("Regime do dia", str(x["regime_dia"])),
-                ("Fibra informada 211 (%)", fmt(x["fibra_pct"], 4)),
-                ("Fibra usada (%)", fmt(x["fibra_usada"], 4) + (" (informada descartada)" if x["fibra_descartada"] else "")),
-                ("TCH de referência (t/h)", fmt(x["tch_ref"], 1)),
-                ("Horas usadas no desempenho (h)", fmt(x["horas_p_h"], 3)),
-                ("Capacidade teórica = horas × TCH ref (t)", fmt(x["horas_p_h"] * x["tch_ref"], 1)),
-                ("P do dia = cana ÷ capacidade", fmt(x["P_bruto"], 4)),
-                ("Descartado como erro de dado?", "Sim" if x["p_descartado"] else "Não"),
-            ]
-            st.table(pd.DataFrame(passos, columns=["Passo", "Valor"]).set_index("Passo"))
-
-        st.subheader("Maiores Desempenhos Diários (para conferir dados)")
+        st.caption("Considera toda a base, sem os filtros da página.")
+        fibra_fora["Tratamento"] = np.where(fibra_fora["fibra_descartada"], "Descartada (impossível)", "Extrapolada pela reta")
         st.dataframe(
-            df.sort_values("P_bruto", ascending=False)[
-                ["Data", "regime_dia", "cana_t", "tch_efetivo", "aproveit_moagem_pct", "tch_ref", "P_bruto", "p_descartado"]
-            ].head(20),
-            hide_index=True,
+            fibra_fora[["Data", "fibra_pct", "fibra_usada", "Tratamento", "regime_dia", "tch_ref", "cana_t"]]
+            .rename(columns={"fibra_pct": "Fibra informada (%)", "fibra_usada": "Fibra usada (%)",
+                             "regime_dia": "Regime", "tch_ref": "TCH ref (t/h)", "cana_t": "Cana moída (t)"}),
+            hide_index=True, height=300,
         )
 
-        st.subheader("Consolidação por Safra")
-        st.dataframe(por_safra, height=300, hide_index=True)
+    st.subheader("Auditar o Cálculo de um Dia")
+    dia_auditado = st.date_input("Dia", value=df["Data"].max().date(), min_value=data_min, max_value=data_max, key="dia_auditoria")
+    linha = diario[diario["Data"] == pd.Timestamp(dia_auditado)]
+    if linha.empty:
+        st.info("Dia sem registro na base.")
+    else:
+        x = linha.iloc[0]
+        passos = [
+            ("Cana moída (t)", fmt(x["cana_t"], 2)),
+            ("Aproveitamento do tempo de moagem 10884 (%)", fmt(x["aproveit_moagem_pct"], 2)),
+            ("Horas de moagem = aproveitamento × 24 (h)", fmt(x["tempo_moagem_h"], 3)),
+            ("Disponibilidade D do dia (inerente: HO ÷ (HO + horas de parada))", fmt(x["D"], 4)),
+            ("Regime do dia", str(x["regime_dia"])),
+            ("Fibra informada 211 (%)", fmt(x["fibra_pct"], 4)),
+            ("Fibra usada (%)", fmt(x["fibra_usada"], 4) + (" (informada descartada)" if x["fibra_descartada"] else "")),
+            ("TCH de referência (t/h)", fmt(x["tch_ref"], 1)),
+            ("Horas usadas no desempenho (h)", fmt(x["horas_p_h"], 3)),
+            ("Capacidade teórica = horas × TCH ref (t)", fmt(x["horas_p_h"] * x["tch_ref"], 1)),
+            ("P do dia = cana ÷ capacidade", fmt(x["P_bruto"], 4)),
+            ("Descartado como erro de dado?", "Sim" if x["p_descartado"] else "Não"),
+        ]
+        st.table(pd.DataFrame(passos, columns=["Passo", "Valor"]).set_index("Passo"))
 
-        st.subheader("Base de Desempenho (planilha)")
-        st.dataframe(base, height=400, hide_index=True)
+    st.subheader("Maiores Desempenhos Diários (para conferir dados)")
+    st.dataframe(
+        df.sort_values("P_bruto", ascending=False)[
+            ["Data", "regime_dia", "cana_t", "tch_efetivo", "aproveit_moagem_pct", "tch_ref", "P_bruto", "p_descartado"]
+        ].head(20),
+        hide_index=True,
+    )
+
+    st.subheader("Distribuição do OEE Diário")
+    validos = df[df["OEE"].notna() & (df["tempo_moagem_h"] >= 12)]
+    fig = px.histogram(validos, x=validos["OEE"] * 100, nbins=40, labels={"x": "OEE (%)"})
+    fig.update_layout(xaxis_title="OEE (%)", yaxis_title="Quantidade de dias")
+    mostrar(fig, 300)
+    st.caption("Dias com 12 h ou mais de moagem.")
+
+    st.subheader("Cálculo Diário do OEE")
+    colunas_dia = [
+        "Data", "regime_dia", "desvio_org_kg", "fibra_usada", "tch_ref", "tempo_moagem_h", "cana_t",
+        "D", "P", "q_global", "q_acucar", "q_etanol", "q_conformidade", "Q", "OEE",
+    ]
+    st.dataframe(df[colunas_dia], height=400, hide_index=True)
+
+    st.subheader("Consolidação por Safra")
+    st.dataframe(por_safra, height=300, hide_index=True)
+
+    st.subheader("Base de Desempenho (planilha)")
+    st.dataframe(base, height=400, hide_index=True)
+
