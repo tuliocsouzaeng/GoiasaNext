@@ -671,9 +671,6 @@ st.markdown("""
 <style>
 [data-testid="stMetricValue"] { font-size: 2.2rem; font-weight: 700; }
 [data-testid="stMetricLabel"] p { font-size: 0.95rem; opacity: 0.8; }
-.historia { border-left: 6px solid #AB63FA; background: rgba(171,99,250,0.08);
-            padding: 0.8rem 1.1rem; border-radius: 0 10px 10px 0; margin: 0.4rem 0 1.2rem 0; line-height: 1.75; }
-.historia .destaque { font-size: 1.3rem; font-weight: 600; }
 .contexto { opacity: 0.65; font-size: 0.9rem; margin-bottom: 0.6rem; }
 </style>
 """, unsafe_allow_html=True)
@@ -695,6 +692,7 @@ with st.expander("Filtros"):
     paradas_label = st.selectbox(
         "Paradas consideradas na disponibilidade",
         ["Todas as paradas", "Somente paradas da indústria", "Somente paradas da agrícola"],
+        index=1,
     )
     periodo = st.date_input("Período", value=(data_min, data_max), min_value=data_min, max_value=data_max)
 
@@ -704,7 +702,7 @@ with st.expander("Parâmetros de cálculo (avançado)"):
         "Meta de Eficiência Global (referência de Qualidade)",
         min_value=0.50, max_value=1.00, value=META_EFICIENCIA_GLOBAL, step=0.01, format="%.2f",
     )
-    incluir_programadas = st.checkbox("Incluir paradas programadas como falha", value=False)
+    incluir_programadas = st.checkbox("Incluir paradas programadas como falha", value=True)
     ref_org_label = st.selectbox(
         "Referência do desempenho no orgânico",
         ["Recorde de moagem do orgânico", "Mesmo TCH do açúcar convencional"],
@@ -768,7 +766,6 @@ def recortar(safras):
 
 
 df, disp_f, falhas_f = recortar(safra_selecionada)
-df_ctx, disp_ctx, falhas_ctx = recortar([])          # mesmo recorte, sem o filtro de safra (para comparar safras)
 
 with avisos_ph:
     for aviso in avisos_escala + validar_escalas(diario):
@@ -781,7 +778,6 @@ if df.empty:
 d_tot = disponibilidade_inerente(disp_f["HORAS_OPERADAS"].sum(), falhas_f["DURACAO_H"].sum(), len(falhas_f))
 res = consolidar(df, meta_ef, d_tot["D"])
 por_safra = consolidar_por(df, "SAFRA", meta_ef, disponibilidade_por(disp_f, falhas_f, "SAFRA")["D"])
-por_safra_ctx = consolidar_por(df_ctx, "SAFRA", meta_ef, disponibilidade_por(disp_ctx, falhas_ctx, "SAFRA")["D"])
 por_regime = consolidar_por(df, "regime_dia", meta_ef, disponibilidade_por(disp_f, falhas_f, "regime_dia")["D"])
 
 COR = {"Disponibilidade": "#636EFA", "Desempenho": "#EF553B", "Qualidade": "#00CC96", "OEE": "#AB63FA"}
@@ -805,7 +801,7 @@ with contexto_ph:
     )
 
 
-# _________________ A história: o que a gerência precisa saber ___________________
+# _________________ Perdas por pilar (alimenta o gráfico em cascata) ___________________
 
 D_, P_, Q_, OEE_ = res["D"], res["P"], res["Q"], res["OEE"]
 perdas = {
@@ -813,29 +809,6 @@ perdas = {
     "Desempenho": D_ * (1 - P_) * 100,
     "Qualidade": D_ * P_ * (1 - Q_) * 100,
 } if not any(pd.isna(x) for x in (D_, P_, Q_)) else {}
-
-linhas_historia = []
-if not pd.isna(OEE_):
-    gap = (OEE_ - meta_oee) * 100
-    linhas_historia.append(
-        f'<span class="destaque">OEE de {pct(OEE_)}</span> - {fmt(abs(gap), 1)} pp '
-        f'{"acima" if gap >= 0 else "abaixo"} da meta de {fmt(meta_oee_pct, 0)}%.'
-    )
-if perdas:
-    maior = max(perdas, key=perdas.get)
-    linhas_historia.append(
-        f'A maior perda está em <b>{maior}</b>: {fmt(perdas[maior], 1)} pp dos {fmt(sum(perdas.values()), 1)} pp '
-        "que faltam para 100%."
-    )
-ps = por_safra_ctx.dropna(subset=["OEE"]).sort_values("SAFRA")
-if len(ps) >= 2:
-    ult, ant = ps.iloc[-1], ps.iloc[-2]
-    delta = (ult["OEE"] - ant["OEE"]) * 100
-    linhas_historia.append(
-        f'<b>{ult["SAFRA"]}</b> fechou em {pct(ult["OEE"])}, {pp(delta)} em relação à <b>{ant["SAFRA"]}</b> ({pct(ant["OEE"])}).'
-    )
-if linhas_historia:
-    st.markdown('<div class="historia">' + "<br>".join(linhas_historia) + "</div>", unsafe_allow_html=True)
 
 
 # _________________ Os 4 números que importam ___________________
@@ -979,7 +952,6 @@ with aba_d:
     c2.metric("MTTR", fmt(d_tot["MTTR"], 2, " h"))
     c3.metric("Horas operadas", fmt(d_tot["horas_operadas"], 0, " h"))
     c4.metric("Horas de parada", fmt(d_tot["horas_parada"], 0, " h"), help=f"{fmt(d_tot['n_falhas'], 0)} falhas")
-    st.caption("Mesma Disponibilidade Inerente da página de MTBF. Mude 'Paradas consideradas' nos filtros para separar indústria e agrícola.")
 
 with aba_p:
     c1, c2, c3, c4 = st.columns(4)
@@ -1137,4 +1109,3 @@ with aba_t:
 
     st.subheader("Base de Desempenho (planilha)")
     st.dataframe(base, height=400, hide_index=True)
-
