@@ -33,8 +33,8 @@ SEM_ORIGEM = "(Sem origem)"
 # Meta de ações concluídas dentro do prazo (%)
 meta_no_prazo = 80
 
-# Quantidade de executantes exibidos no gráfico
-TOP_EXECUTANTES = 15
+# Quantidade padrão de executantes exibidos no gráfico (ajustável pelo slider)
+TOP_EXECUTANTES_PADRAO = 15
 
 
 # _________________________ Importação dos Dados ______________________________
@@ -124,6 +124,35 @@ def limites_datas(serie):
 abertura_min, abertura_max = limites_datas(acoes["DATA_ABERTURA"])
 fechamento_min, fechamento_max = limites_datas(acoes["DATA_FECHAMENTO"])
 
+hoje_data = pd.Timestamp.today().normalize()
+
+OPCOES_PERIODO = ["Todo o período", "Este ano (01/01 até hoje)", "Personalizado"]
+
+
+def seletor_periodo(titulo, chave, data_min, data_max):
+    """Retorna (data_inicial, data_final) a ser aplicada ou None (sem filtro)."""
+    opcao = st.radio(titulo, OPCOES_PERIODO, horizontal=True, key=f"{chave}_opcao")
+
+    if opcao == OPCOES_PERIODO[1]:
+        return pd.Timestamp(year=hoje_data.year, month=1, day=1), hoje_data
+
+    if opcao == OPCOES_PERIODO[2]:
+        intervalo = st.date_input(
+            f"{titulo} - intervalo",
+            value=(data_min, data_max),
+            min_value=data_min,
+            max_value=data_max,
+            format="DD/MM/YYYY",
+            key=f"{chave}_intervalo",
+        )
+        if len(intervalo) == 2:
+            return pd.Timestamp(intervalo[0]), pd.Timestamp(intervalo[1])
+
+    return None
+
+
+st.title("Indicadores de Ações")
+
 with st.expander("Abrir Filtros"):
     origem_selecionada = st.multiselect(
         "Selecione a Origem",
@@ -137,25 +166,14 @@ with st.expander("Abrir Filtros"):
         "Selecione o Status",
         ["NO PRAZO", "ATRASADO", "CONCLUÍDO", "CANCELADA"],
     )
-    periodo_abertura = st.date_input(
-        "Data de Abertura (intervalo)",
-        value=(abertura_min, abertura_max),
-        min_value=abertura_min,
-        max_value=abertura_max,
-        format="DD/MM/YYYY",
-        key="periodo_abertura",
+    intervalo_abertura = seletor_periodo(
+        "Data de Abertura", "abertura", abertura_min, abertura_max
     )
-    periodo_fechamento = st.date_input(
-        "Data de Fechamento (intervalo)",
-        value=(fechamento_min, fechamento_max),
-        min_value=fechamento_min,
-        max_value=fechamento_max,
-        format="DD/MM/YYYY",
-        key="periodo_fechamento",
+    intervalo_fechamento = seletor_periodo(
+        "Data de Fechamento", "fechamento", fechamento_min, fechamento_max
     )
     st.caption(
-        "Os filtros de data só são aplicados quando o intervalo é alterado. "
-        "Ao restringir a Abertura ou o Fechamento, ações sem essa data "
+        "Ao filtrar a Abertura ou o Fechamento, ações sem essa data "
         "(ex.: canceladas, ou em aberto no caso do Fechamento) ficam fora do resultado."
     )
 
@@ -172,23 +190,21 @@ if status_selecionado:
     acoes_filtradas = acoes_filtradas[acoes_filtradas["STATUS"].isin(status_selecionado)]
 
 # Abertura
-if len(periodo_abertura) == 2 and tuple(periodo_abertura) != (abertura_min, abertura_max):
-    ini, fim = pd.Timestamp(periodo_abertura[0]), pd.Timestamp(periodo_abertura[1])
+if intervalo_abertura is not None:
+    ini, fim = intervalo_abertura
     acoes_filtradas = acoes_filtradas[
         (acoes_filtradas["DATA_ABERTURA"] >= ini) & (acoes_filtradas["DATA_ABERTURA"] <= fim)
     ]
 
 # Fechamento
-if len(periodo_fechamento) == 2 and tuple(periodo_fechamento) != (fechamento_min, fechamento_max):
-    ini, fim = pd.Timestamp(periodo_fechamento[0]), pd.Timestamp(periodo_fechamento[1])
+if intervalo_fechamento is not None:
+    ini, fim = intervalo_fechamento
     acoes_filtradas = acoes_filtradas[
         (acoes_filtradas["DATA_FECHAMENTO"] >= ini) & (acoes_filtradas["DATA_FECHAMENTO"] <= fim)
     ]
 
 
 # _________________________ Criação da Página ___________________________
-
-st.title("Indicadores de Ações")
 
 if acoes_filtradas.empty:
     st.info("Nenhuma ação encontrada com os filtros selecionados.")
@@ -272,11 +288,6 @@ with l1c1:
 with l1c2:
     st.metric("% de Conclusão", f"{percentual_conclusao:.1f}%")
 
-    with st.popover("Como é calculado?"):
-        st.write("""
-        % de Conclusão = Ações Concluídas / (Total de Ações − Canceladas)
-        """)
-
 with l1c3:
     st.metric(
         "% Concluídas no Prazo",
@@ -284,21 +295,9 @@ with l1c3:
         delta=f"{percentual_no_prazo - meta_no_prazo:.1f} p.p. vs meta ({meta_no_prazo}%)",
     )
 
-    with st.popover("Como é calculado?"):
-        st.write("""
-        % Concluídas no Prazo = Ações Concluídas com Fechamento ≤ Prazo / Ações Concluídas
-
-        Meta configurada no código (variável meta_no_prazo).
-        """)
-
 # Linha 2
 with l2c1:
     st.metric("Ações em Aberto", qtd_abertas)
-
-    with st.popover("Como é calculado?"):
-        st.write("""
-        Ações com Status **No Prazo** ou **Atrasado** (ainda sem fechamento).
-        """)
 
 with l2c2:
     st.metric(
@@ -308,20 +307,8 @@ with l2c2:
         delta_color="inverse",
     )
 
-    with st.popover("Como é calculado?"):
-        st.write("""
-        Ações com Status **Atrasado**.
-
-        O percentual é calculado sobre as ações em aberto.
-        """)
-
 with l2c3:
     st.metric("Vencem em até 7 dias", vencem_7_dias)
-
-    with st.popover("Como é calculado?"):
-        st.write("""
-        Ações com Status **No Prazo** cujo prazo vence entre hoje e os próximos 7 dias.
-        """)
 
 # Linha 3
 with l3c1:
@@ -382,7 +369,8 @@ with l5c1:
         .reset_index(name="Quantidade")
     )
     ordem_origem = (
-        origem_status.groupby("ORIGEM_N")["Quantidade"].sum().sort_values().index.tolist()
+        origem_status.groupby("ORIGEM_N")["Quantidade"].sum()
+        .sort_values(ascending=False).index.tolist()
     )
 
     fig = px.bar(
@@ -396,6 +384,8 @@ with l5c1:
         title="Ações por Origem e Status",
         labels={"ORIGEM_N": "Origem", "STATUS": "Status"},
     )
+    # autorange "reversed": a primeira categoria (maior) fica no topo
+    fig.update_yaxes(categoryorder="array", categoryarray=ordem_origem, autorange="reversed")
     fig.update_layout(height=max(400, 28 * len(ordem_origem) + 150))
 
     st.plotly_chart(fig, use_container_width=True)
@@ -409,14 +399,26 @@ with l6c1:
         .size()
         .reset_index(name="Quantidade")
     )
-    top_exec = (
+    total_por_exec = (
         exec_status.groupby("EXECUTANTE_N")["Quantidade"]
         .sum()
         .sort_values(ascending=False)
-        .head(TOP_EXECUTANTES)
     )
+    qtd_executantes = len(total_por_exec)
+
+    if qtd_executantes > 1:
+        top_n = st.slider(
+            "Quantidade de executantes no gráfico",
+            min_value=1,
+            max_value=qtd_executantes,
+            value=min(TOP_EXECUTANTES_PADRAO, qtd_executantes),
+        )
+    else:
+        top_n = qtd_executantes
+
+    top_exec = total_por_exec.head(top_n)
     exec_status = exec_status[exec_status["EXECUTANTE_N"].isin(top_exec.index)]
-    ordem_exec = top_exec.sort_values().index.tolist()
+    ordem_exec = top_exec.index.tolist()  # maior primeiro
 
     fig = px.bar(
         exec_status,
@@ -426,9 +428,10 @@ with l6c1:
         orientation="h",
         color_discrete_map=CORES_STATUS,
         category_orders={"EXECUTANTE_N": ordem_exec},
-        title=f"Ações por Executante e Status (Top {TOP_EXECUTANTES})",
+        title=f"Ações por Executante e Status (Top {top_n})",
         labels={"EXECUTANTE_N": "Executante", "STATUS": "Status"},
     )
+    fig.update_yaxes(categoryorder="array", categoryarray=ordem_exec, autorange="reversed")
     fig.update_layout(height=max(400, 28 * len(ordem_exec) + 150))
 
     st.plotly_chart(fig, use_container_width=True)
