@@ -18,6 +18,7 @@ pages = {
         st.Page("pages/indicadores_projetos.py", title="Indicadores dos Projetos"),
         st.Page("pages/mtbf.py", title="MTBF"),
         st.Page("pages/oee.py", title="OEE"),
+        st.Page("pages/acoes.py", title="Ações"),
     ],
     "Estáticos": [
         st.Page("pages/tanques.py", title="Tanques"),
