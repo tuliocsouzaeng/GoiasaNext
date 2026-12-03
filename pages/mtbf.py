@@ -94,10 +94,19 @@ def carregar_paradas():
         df[col] = df[col].astype(str).str.strip()
     df["Tipo de Parada"] = df["Tipo de Parada"].str.upper()
 
-    # A duração é recalculada a partir de início/fim (a coluna "Duração (Horas)"
-    # pode vir arredondada ou com formatos mistos).
-    df["DURACAO_H"] = (df["FIM"] - df["INICIO"]).dt.total_seconds() / 3600
+    # Usa a coluna "Duração (Horas)" da planilha (aceita 0,42 / 0.42 / 1.234,5).
+    # Se estiver vazia/inválida, usa Fim − Início como reserva.
+    dur_calc = (df["FIM"] - df["INICIO"]).dt.total_seconds() / 3600
+    if "Duração (Horas)" in df.columns:
+        df["DURACAO_H"] = _para_float(df["Duração (Horas)"]).fillna(dur_calc)
+    else:
+        df["DURACAO_H"] = dur_calc
     df = df[df["DURACAO_H"] > 0]
+
+    # Mantém a coluna original igual à duração efetivamente usada nos indicadores,
+    # para que a tabela e os indicadores sempre batam.
+    df["Duração (Horas)"] = df["DURACAO_H"]
+
     df["DATA_CONVERTIDA"] = df["INICIO"].dt.normalize()
     df["ANO"] = df["INICIO"].dt.year
     df["MES"] = df["INICIO"].dt.to_period("M").dt.to_timestamp()
@@ -128,9 +137,8 @@ disp = carregar_disponibilidade()
 # _________________________ Classificações ______________________________
 
 def classificar_safra(data):
-    # Safra inicia em abril. Ex.: abr/2025 a mar/2026 = Safra 25
-    ano = data.year if data.month >= 4 else data.year - 1
-    return f"Safra {str(ano)[-2:]}"
+    # Safra = ano civil. Ex.: qualquer data de 2025 = Safra 25
+    return f"Safra {str(data.year)[-2:]}"
 
 
 paradas["SAFRA"] = paradas["INICIO"].apply(classificar_safra)
@@ -213,6 +221,7 @@ if excluir_externas:
         & ~paradas_f["AREA"].str.upper().isin(AREAS_EXTERNAS)
     ]
 
+# "falhas" obedece a TODOS os filtros, inclusive "Incluir paradas programadas como falha"
 falhas = paradas_f if incluir_programadas else paradas_f[paradas_f["Tipo de Parada"] != TIPO_PROGRAMADA]
 
 
@@ -308,7 +317,8 @@ with l1c2:
         st.write("""
         MTTR = Soma das Durações das Paradas ÷ Número de Falhas
 
-        A duração é calculada por Fim − Início de cada parada.
+        A duração é a coluna "Duração (Horas)" da planilha. Se estiver vazia ou inválida,
+        usa Fim − Início da parada.
         """)
 
 with l1c3:
@@ -549,8 +559,14 @@ with l8c1:
 
 with l9c1:
     with st.expander("Mais Detalhes - Dados Brutos"):
+        # Mesma base dos indicadores: obedece a todos os filtros
+        # (período, safra, área, tipo, equipamento, externas e programadas como falha)
         st.subheader("Paradas (Falhas) Filtradas")
-        st.dataframe(paradas_f, height=400)
+        st.dataframe(falhas, height=400)
+        st.caption(
+            f"{fmt(len(falhas), 0)} parada(s) | "
+            f"Soma da duração: {fmt(falhas['DURACAO_H'].sum(), 1, ' h')}"
+        )
 
         st.subheader("Disponibilidade (Dias Efetivos de Moagem) no Período")
         st.dataframe(disp_f, height=400)
