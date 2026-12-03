@@ -512,9 +512,8 @@ def avisos_fibra(diario: pd.DataFrame):
 
 
 def classificar_safra(data) -> str:
-    """Safra começa em abril. Ex.: abr/2025 a mar/2026 = Safra 25."""
-    ano = data.year if data.month >= 4 else data.year - 1
-    return f"Safra {str(ano)[-2:]}"
+    """Safra = ano civil. Ex.: qualquer data de 2025 = Safra 25."""
+    return f"Safra {str(data.year)[-2:]}"
 
 # =============================================================================
 # MOTOR DE CÁLCULO DO OEE  (fim)
@@ -645,9 +644,18 @@ def carregar_paradas():
         df[col] = df[col].astype(str).str.strip()
     df["Tipo de Parada"] = df["Tipo de Parada"].str.upper()
 
-    # Duração recalculada por Fim - Início (igual ao MTBF)
-    df["DURACAO_H"] = (df["FIM"] - df["INICIO"]).dt.total_seconds() / 3600
+    # Usa a coluna "Duração (Horas)" da planilha (aceita 0,42 / 0.42 / 1.234,5), igual ao MTBF.
+    # Se estiver vazia/inválida, usa Fim − Início como reserva.
+    dur_calc = (df["FIM"] - df["INICIO"]).dt.total_seconds() / 3600
+    if "Duração (Horas)" in df.columns:
+        df["DURACAO_H"] = _para_float(df["Duração (Horas)"]).fillna(dur_calc)
+    else:
+        df["DURACAO_H"] = dur_calc
     df = df[df["DURACAO_H"] > 0]
+
+    # Mantém a coluna original igual à duração efetivamente usada nos indicadores
+    df["Duração (Horas)"] = df["DURACAO_H"]
+
     df["DATA_CONVERTIDA"] = df["INICIO"].dt.normalize()
 
     # "Área / Setor" -> macro-área (antes da barra), igual ao MTBF
@@ -887,8 +895,9 @@ with h2:
             D = MTBF ÷ (MTBF + MTTR) = Horas operadas ÷ (Horas operadas + Horas de parada)
 
             - Horas operadas = Σ (dias efetivos de moagem × 24) da planilha Disponibilidade.
-            - Horas de parada = Σ duração das paradas (fim − início), pelo dia de início.
+            - Horas de parada = Σ coluna "Duração (Horas)" das paradas (se vazia, fim − início), pelo dia de início.
             - Paradas programadas não contam como falha, a menos que o filtro seja marcado.
+            - As paradas usadas aparecem na aba "Detalhes técnicos".
 
             **Paradas consideradas**: todas; somente indústria (exclui clima, incêndio acidental,
             Frente de Colheita e área Agrícola, como "Excluir paradas externas" do MTBF); ou somente agrícola.
@@ -1097,6 +1106,33 @@ with aba_r:
     mostrar(fig, 360)
 
 with aba_t:
+    # ---- Paradas usadas no cálculo da Disponibilidade (obedecem a todos os filtros da página)
+    st.subheader("Paradas Utilizadas no Cálculo da Disponibilidade")
+    st.caption(
+        "Mesma base do indicador de Disponibilidade: respeita período, safra, regime, "
+        "'Paradas consideradas na disponibilidade' e 'Incluir paradas programadas como falha'."
+    )
+    if falhas_f.empty:
+        st.info("Nenhuma parada para os filtros selecionados.")
+    else:
+        colunas_paradas = [
+            c for c in ["INICIO", "FIM", "Localização", "Área / Setor", "AREA", "Tipo de Parada",
+                        "DURACAO_H", "Descrição da Ocorrência", "SAFRA", "regime_dia"]
+            if c in falhas_f.columns
+        ]
+        tabela_paradas = falhas_f[colunas_paradas].rename(columns={
+            "INICIO": "Início", "FIM": "Fim", "Localização": "Equipamento", "AREA": "Macro-área",
+            "DURACAO_H": "Duração (h)", "Descrição da Ocorrência": "Descrição",
+            "SAFRA": "Safra", "regime_dia": "Regime",
+        })
+        st.dataframe(tabela_paradas, hide_index=True, height=400)
+        st.caption(
+            f"{fmt(len(falhas_f), 0)} parada(s) | "
+            f"Soma da duração: {fmt(falhas_f['DURACAO_H'].sum(), 1, ' h')} "
+            f"(igual às Horas de parada do indicador) | "
+            f"Horas operadas: {fmt(disp_f['HORAS_OPERADAS'].sum(), 0, ' h')}"
+        )
+
     aviso_fibra, info_fibra = avisos_fibra(diario)
     fibra_fora = diario[diario["fibra_fora_faixa"]].copy()
     st.subheader(f"Dias com Fibra Fora de 11% a 16% ({fmt(len(fibra_fora), 0)})")
