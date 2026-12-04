@@ -17,13 +17,14 @@ if not st.session_state.get("authenticated", False):
 # _________________________ Importação dos Dados ______________________________
 # Planilhas no Drive (mesmo padrão do indicadores_manutencao):
 #   - "Paradas_25_26"   -> aba "Paradas_25_26"   (falhas / paradas)
-#   - "Disponibilidade" -> aba "Disponibilidade" (dias efetivos de moagem por dia)
+#   - "Desempenho"      -> aba "Desempenho"      (coluna "10884 - Aproveit. tempo Moagem (%)")
 # Para atualizar, basta acrescentar linhas nas planilhas. Cabeçalhos iguais aos arquivos.
 
 PLANILHA_PARADAS = "Paradas_25_26"
 ABA_PARADAS = "Paradas_25_26"
-PLANILHA_DISP = "Disponibilidade"
-ABA_DISP = "Disponibilidade"
+PLANILHA_DISP = "Desempenho"
+ABA_DISP = "Desempenho"
+COD_APROVEIT_MOAGEM = "10884"  # código da coluna "Aproveit. tempo Moagem (%)" (o cabeçalho tem quebra de linha)
 
 TIPO_PROGRAMADA = "PARADA PROGRAMADA"
 TIPOS_EXTERNOS = ["CLIMA", "INCENDIO ACIDENTAL"]  # causas fora do controle da manutenção
@@ -116,14 +117,22 @@ def carregar_paradas():
 
 @st.cache_data(ttl=300)
 def carregar_disponibilidade():
+    """Dias efetivos de moagem por dia, a partir de "Aproveit. tempo Moagem (%)" ÷ 100."""
     gc = get_gspread_client()
     aba = gc.open(PLANILHA_DISP).worksheet(ABA_DISP)
-    df = pd.DataFrame(aba.get_all_records())
-    df.columns = ["Data", "DIAS_MOAGEM"]
-    df["Data"] = _parse_datetime(df["Data"]).dt.normalize()
-    df["DIAS_MOAGEM"] = _para_float(df["DIAS_MOAGEM"])
+    raw = pd.DataFrame(aba.get_all_records())
+
+    # Localiza as colunas pelo nome normalizado (o cabeçalho tem "\n" e o prefixo pode variar)
+    col_data = next(c for c in raw.columns if str(c).strip().lower() == "data")
+    col_aprov = next(c for c in raw.columns if COD_APROVEIT_MOAGEM in str(c))
+
+    df = pd.DataFrame({
+        "Data": _parse_datetime(raw[col_data]).dt.normalize(),
+        # Percentual (0-100) -> fração do dia (0-1), equivalente ao antigo DIAS_MOAGEM
+        "DIAS_MOAGEM": _para_float(raw[col_aprov]) / 100,
+    })
     df = df.dropna(subset=["Data", "DIAS_MOAGEM"])
-    # O histórico pode ter blocos repetidos: mantém 1 registro por dia
+    # Mantém 1 registro por dia
     df = df.drop_duplicates(subset="Data", keep="last").sort_values("Data")
     df["HORAS_OPERADAS"] = df["DIAS_MOAGEM"] * 24
     df["ANO"] = df["Data"].dt.year
@@ -304,8 +313,8 @@ with l1c1:
         st.write("""
         MTBF = Horas Operadas ÷ Número de Falhas
 
-        Horas Operadas = Σ (Dias efetivos de moagem × 24) no período.
-        Fonte: Disponibilidade (indústria inteira).
+        Horas Operadas = Σ (Aproveitamento do tempo de moagem ÷ 100 × 24) no período.
+        Fonte: planilha Desempenho, coluna "Aproveit. tempo Moagem (%)" (indústria inteira).
 
         Número de Falhas = paradas registradas no período, de acordo com os filtros.
         Fonte: Paradas. Por padrão, as paradas programadas contam como falha
@@ -578,7 +587,7 @@ with l9c1:
             f"Soma da duração: {fmt(falhas['DURACAO_H'].sum(), 1, ' h')}"
         )
 
-        st.subheader("Disponibilidade (Dias Efetivos de Moagem) no Período")
+        st.subheader("Aproveitamento do Tempo de Moagem (Dias Efetivos) no Período")
         st.dataframe(disp_f, height=400)
 
         st.subheader("MTBF por Equipamento")
