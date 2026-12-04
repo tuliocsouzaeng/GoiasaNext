@@ -48,8 +48,9 @@ def mostrar(fig):
 
 
 def _parse_datetime(serie):
-    """Aceita AAAA-MM-DD[ HH:MM[:SS]] e DD/MM/AAAA[ HH:MM[:SS]] sem trocar dia e mês."""
-    s = serie.astype(str).str.strip()
+    """Aceita AAAA-MM-DD[ HH:MM[:SS]] (com espaço ou 'T') e DD/MM/AAAA[ HH:MM[:SS]]
+    sem trocar dia e mês."""
+    s = serie.astype(str).str.strip().str.replace("T", " ", regex=False)
     formatos = [
         "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
         "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
@@ -173,10 +174,10 @@ with st.expander("Abrir Filtros"):
         sorted(paradas["Localização"].dropna().unique().tolist()),
     )
     incluir_programadas = st.checkbox(
-        "Incluir paradas programadas como falha", value=False
+        "Incluir paradas programadas como falha", value=True
     )
     excluir_externas = st.checkbox(
-        "Excluir paradas externas (clima, incêndio acidental, Frente de Colheita e área Agrícola)", value=False
+        "Excluir paradas externas (clima, incêndio acidental, Frente de Colheita e área Agrícola)", value=True
     )
     periodo = st.date_input(
         "Período",
@@ -209,17 +210,19 @@ if area_selecionada:
 if equipamento_selecionado:
     paradas_f = paradas_f[paradas_f["Localização"].isin(equipamento_selecionado)]
 
-# Paradas programadas: respeitam período, safra, área e equipamento (não o filtro de tipo)
-paradas_programadas = paradas_f[paradas_f["Tipo de Parada"] == TIPO_PROGRAMADA]
-
-if tipo_selecionado:
-    paradas_f = paradas_f[paradas_f["Tipo de Parada"].isin(tipo_selecionado)]
+# Exclusão de externas: vale para falhas E para paradas programadas
 if excluir_externas:
     paradas_f = paradas_f[
         ~paradas_f["Tipo de Parada"].isin(TIPOS_EXTERNOS)
         & ~paradas_f["Localização"].str.upper().isin(LOCAIS_EXTERNOS)
         & ~paradas_f["AREA"].str.upper().isin(AREAS_EXTERNAS)
     ]
+
+# Paradas programadas: respeitam período, safra, área, equipamento e externas (não o filtro de tipo)
+paradas_programadas = paradas_f[paradas_f["Tipo de Parada"] == TIPO_PROGRAMADA]
+
+if tipo_selecionado:
+    paradas_f = paradas_f[paradas_f["Tipo de Parada"].isin(tipo_selecionado)]
 
 # "falhas" obedece a TODOS os filtros, inclusive "Incluir paradas programadas como falha"
 falhas = paradas_f if incluir_programadas else paradas_f[paradas_f["Tipo de Parada"] != TIPO_PROGRAMADA]
@@ -305,7 +308,9 @@ with l1c1:
         Fonte: Disponibilidade (indústria inteira).
 
         Número de Falhas = paradas registradas no período, de acordo com os filtros.
-        Fonte: Paradas. Por padrão, paradas programadas não contam como falha.
+        Fonte: Paradas. Por padrão, as paradas programadas contam como falha
+        (desmarque o filtro para excluí-las) e as paradas externas (clima, incêndio
+        acidental, Frente de Colheita e área Agrícola) ficam de fora.
 
         Quando se filtra por área, tipo ou equipamento, o tempo operado continua sendo o da indústria inteira.
         """)
@@ -339,7 +344,11 @@ with l1c4:
 
     with st.popover("Como é calculado?"):
         st.write("""
-        Quantidade de paradas no período, sem as paradas programadas (a menos que o filtro seja marcado).
+        Quantidade de paradas no período, de acordo com os filtros.
+
+        Por padrão, inclui as paradas programadas (desmarque o filtro para excluí-las)
+        e exclui as paradas externas (clima, incêndio acidental, Frente de Colheita
+        e área Agrícola).
         """)
 
 with l2c1:
@@ -553,8 +562,9 @@ with l8c1:
         tabela_prog["Duração (h)"] = tabela_prog["Duração (h)"].round(2)
         st.dataframe(tabela_prog, hide_index=True, use_container_width=True)
         st.caption(
-            "Estas paradas são planejadas e não entram no MTBF, a menos que o filtro "
-            "'Incluir paradas programadas como falha' esteja marcado."
+            "Estas paradas são planejadas e só entram no MTBF se o filtro "
+            "'Incluir paradas programadas como falha' estiver marcado (padrão). "
+            "Paradas externas são removidas quando o filtro de externas está ativo."
         )
 
 with l9c1:
