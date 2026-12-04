@@ -362,7 +362,10 @@ with l1c4:
 
 with l2c1:
     st.metric("Horas Operadas", fmt(horas_operadas, 0, " h"))
-    st.caption(f"{fmt(dias_moagem, 1)} dias efetivos de moagem")
+    st.caption(
+        f"{fmt(dias_moagem, 1)} dias efetivos de moagem "
+        f"em {fmt(dias_calendario, 0)} dias do período"
+    )
 
 with l2c2:
     st.metric("Horas de Parada (falhas)", fmt(horas_parada, 1, " h"))
