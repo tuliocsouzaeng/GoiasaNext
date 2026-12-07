@@ -761,15 +761,13 @@ with st.expander("Parâmetros de cálculo (avançado)"):
     perf_plano = pc3.number_input("Performance", 0.0, 2.0, PLANO_PERFORMANCE, 0.0001, format="%.4f")
 
     qc1, qc2, qc3 = st.columns(3)
-    q_global_direto = qc1.checkbox("Informar Q Global diretamente", value=False)
-    if q_global_direto:
-        q_global_plano = qc1.number_input(
-            "Q Global", 0.0, 1.0, round(PLANO_META_GLOBAL / META_EFICIENCIA_GLOBAL, 4), 0.0001, format="%.4f")
-    else:
-        meta_global_plano = qc1.number_input(
-            "Meta da Eficiência Global (plano)", 0.0, 1.0, PLANO_META_GLOBAL, 0.01, format="%.4f")
-        q_global_plano = min(1.0, meta_global_plano / meta_ef)
-        qc1.caption(f"Q Global = {fmt(meta_global_plano, 4)} ÷ {fmt(meta_ef, 2)} = {fmt(q_global_plano, 4)}")
+    meta_global_plano = qc1.number_input(
+        "Meta da Eficiência Global (plano)", 0.0, 1.0, PLANO_META_GLOBAL, 0.01, format="%.4f")
+    q_global_plano = min(1.0, meta_global_plano / meta_ef)
+    qc1.caption(
+        "Q Global = Meta da Eficiência Global (plano) ÷ Meta da Eficiência Global (avançado) "
+        f"= {fmt(q_global_plano, 4)}"
+    )
     q_acucar_plano = qc2.number_input("Q Açúcar (ESP + SUP + A400)", 0.0, 1.0, PLANO_Q_ACUCAR, 0.0001, format="%.4f")
     q_etanol_plano = qc3.number_input("Q Etanol", 0.0, 1.0, PLANO_Q_ETANOL, 0.0001, format="%.4f")
 
