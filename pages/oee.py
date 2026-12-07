@@ -13,7 +13,7 @@ import pandas as pd
 
 # ---------------------------- Configurações ----------------------------------
 
-META_EFICIENCIA_GLOBAL = 0.92      # meta de referência da Eficiência Global (configurável)
+META_EFICIENCIA_GLOBAL = 0.92      # referência de Eficiência Global (limite alcançável; configurável)
 TEMPO_PROGRAMADO_H_DIA = 24.0      # horas programadas por dia presente na base
 FIBRA_MIN, FIBRA_MAX, FIBRA_PASSO = 11.00, 16.00, 0.25
 REGIMES = {"convencional", "organico"}
@@ -33,6 +33,14 @@ LOCAIS_EXTERNOS = ["FRENTE DE COLHEITA"]
 AREAS_EXTERNAS = ["AGRÍCOLA"]
 METODO_TCH_EFETIVO = "tch_efetivo"       # P = 12777 / TCH de referência do regime
 METODO_HORAS_MOAGEM = "horas_moagem"     # P = cana / (horas de moagem 10884 x TCH de referência)
+
+# Plano de Produção Industrial (valores padrão da meta de OEE)
+PLANO_DISP_INDUSTRIAL = 0.9797
+PLANO_DISP_GERAL = 0.8998
+PLANO_PERFORMANCE = 1.0
+PLANO_META_GLOBAL = 0.90
+PLANO_Q_ACUCAR = 0.9302
+PLANO_Q_ETANOL = 1.0
 
 CAPACIDADE_TCH_POR_FIBRA = {
     11.00: {"convencional": 712,   "organico": 565.1},
@@ -740,11 +748,46 @@ with st.expander("Filtros"):
     periodo = st.date_input("Período", value=(data_min, data_max), min_value=data_min, max_value=data_max)
 
 with st.expander("Parâmetros de cálculo (avançado)"):
-    meta_oee_pct = st.number_input("Meta de OEE (%)", min_value=1.0, max_value=100.0, value=85.0, step=1.0, format="%.0f")
     meta_ef = st.number_input(
         "Meta de Eficiência Global (referência de Qualidade)",
         min_value=0.50, max_value=1.00, value=META_EFICIENCIA_GLOBAL, step=0.01, format="%.2f",
+        help="Não é uma meta: é o limite alcançável quando tudo funciona corretamente.",
     )
+
+    st.markdown("**Plano de Produção Industrial (meta de OEE)**")
+    pc1, pc2, pc3 = st.columns(3)
+    disp_ind_plano = pc1.number_input("Disponibilidade Industrial", 0.0, 1.0, PLANO_DISP_INDUSTRIAL, 0.0001, format="%.4f")
+    disp_ger_plano = pc2.number_input("Disponibilidade Geral", 0.0, 1.0, PLANO_DISP_GERAL, 0.0001, format="%.4f")
+    perf_plano = pc3.number_input("Performance", 0.0, 2.0, PLANO_PERFORMANCE, 0.0001, format="%.4f")
+
+    qc1, qc2, qc3 = st.columns(3)
+    q_global_direto = qc1.checkbox("Informar Q Global diretamente", value=False)
+    if q_global_direto:
+        q_global_plano = qc1.number_input(
+            "Q Global", 0.0, 1.0, round(PLANO_META_GLOBAL / META_EFICIENCIA_GLOBAL, 4), 0.0001, format="%.4f")
+    else:
+        meta_global_plano = qc1.number_input(
+            "Meta da Eficiência Global (plano)", 0.0, 1.0, PLANO_META_GLOBAL, 0.01, format="%.4f")
+        q_global_plano = min(1.0, meta_global_plano / meta_ef)
+        qc1.caption(f"Q Global = {fmt(meta_global_plano, 4)} ÷ {fmt(meta_ef, 2)} = {fmt(q_global_plano, 4)}")
+    q_acucar_plano = qc2.number_input("Q Açúcar (ESP + SUP + A400)", 0.0, 1.0, PLANO_Q_ACUCAR, 0.0001, format="%.4f")
+    q_etanol_plano = qc3.number_input("Q Etanol", 0.0, 1.0, PLANO_Q_ETANOL, 0.0001, format="%.4f")
+
+    qualidade_plano = q_global_plano * q_acucar_plano * q_etanol_plano
+    oee_ind_plano = disp_ind_plano * perf_plano * qualidade_plano
+    oee_ger_plano = disp_ger_plano * perf_plano * qualidade_plano
+    st.caption(
+        f"Qualidade = {pct(qualidade_plano, 2)} · OEE Industrial = {pct(oee_ind_plano, 2)} · "
+        f"OEE Geral (Indústria e Agrícola) = {pct(oee_ger_plano, 2)}"
+    )
+
+    meta_manual = st.checkbox("Informar a meta de OEE manualmente (ignora o plano)", value=False)
+    meta_oee_manual_pct = st.number_input(
+        "Meta de OEE manual (%)", min_value=1.0, max_value=100.0, value=85.0, step=0.5, format="%.1f",
+        disabled=not meta_manual,
+    )
+
+    st.markdown("**Outros parâmetros**")
     incluir_programadas = st.checkbox("Incluir paradas programadas como falha", value=True)
     ref_org_label = st.selectbox(
         "Referência do desempenho no orgânico",
@@ -766,12 +809,23 @@ if len(periodo) == 2:
     data_inicial, data_final = periodo
 else:
     data_inicial, data_final = data_min, data_max
-meta_oee = meta_oee_pct / 100.0
 
 # O regime e o TCH são calculados sobre a base completa (herança de regime/fibra entre dias),
 # e só depois filtrados.
 paradas_cons = {"Todas as paradas": PARADAS_TODAS, "Somente paradas da indústria": PARADAS_INDUSTRIA,
                 "Somente paradas da agrícola": PARADAS_AGRICOLA}[paradas_label]
+
+# Meta de OEE: manual, ou do Plano de Produção conforme as paradas consideradas
+if meta_manual:
+    meta_oee, nome_meta = meta_oee_manual_pct / 100.0, "Meta manual"
+elif paradas_cons == PARADAS_INDUSTRIA:
+    meta_oee, nome_meta = oee_ind_plano, "Meta OEE Industrial"
+elif paradas_cons == PARADAS_TODAS:
+    meta_oee, nome_meta = oee_ger_plano, "Meta OEE Geral"
+else:  # somente agrícola: o plano não tem meta para esse recorte
+    meta_oee, nome_meta = meta_oee_manual_pct / 100.0, "Meta manual"
+meta_oee_pct = meta_oee * 100.0
+
 ref_org = REF_ORG_RECORDE if ref_org_label.startswith("Recorde") else REF_ORG_CONVENCIONAL
 diario = calcular_oee_diario(
     base, meta_ef, zero_nao_informado, int(max_desvio), METODO_HORAS_MOAGEM, p_max, ref_org,
@@ -890,7 +944,7 @@ h1, h2, h3, h4 = st.columns([1.35, 1, 1, 1])
 with h1:
     with st.container(border=True):
         st.metric("OEE", pct(OEE_),
-                  delta=(pp((OEE_ - meta_oee) * 100) + f" vs meta de {fmt(meta_oee_pct, 0)}%") if not pd.isna(OEE_) else None)
+                  delta=(pp((OEE_ - meta_oee) * 100) + f" vs {nome_meta.lower()} de {fmt(meta_oee_pct, 1)}%") if not pd.isna(OEE_) else None)
         with st.popover("ⓘ"):
             st.write("""
             OEE = Disponibilidade × Desempenho × Qualidade
@@ -984,7 +1038,7 @@ with col_ev:
             visible=True if nome == "OEE" else "legendonly",
         )
     fig.add_hline(y=meta_oee_pct, line_dash="dot", line_color="gray",
-                  annotation_text=f"Meta {fmt(meta_oee_pct, 0)}%", annotation_position="top left")
+                  annotation_text=f"{nome_meta} {fmt(meta_oee_pct, 1)}%", annotation_position="top left")
     fig.update_layout(barmode="group", yaxis_title="%", xaxis_title=None)
     fig.update_xaxes(type="category")
     mostrar(fig, 400)
