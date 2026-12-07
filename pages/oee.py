@@ -536,8 +536,10 @@ if not st.session_state.get("authenticated", False):
 
 
 # _________________________ Importação dos Dados ______________________________
-# Planilha no Drive (mesmo padrão do MTBF): "Desempenho" -> aba "Desempenho"
-# Para atualizar, basta acrescentar linhas (um dia por linha), mantendo os cabeçalhos.
+# Planilhas no Drive (mesmo padrão do MTBF):
+#   - "Desempenho"    -> aba "Desempenho"    (indicadores diários; a disponibilidade vem da coluna 10884)
+#   - "Paradas_25_26" -> aba "Paradas_25_26" (paradas / falhas)
+# Para atualizar, basta acrescentar linhas nas planilhas, mantendo os cabeçalhos.
 
 PLANILHA_DESEMPENHO = "Desempenho"
 ABA_DESEMPENHO = "Desempenho"
@@ -576,15 +578,18 @@ def _parse_data(serie):
     return out
 
 
-PLANILHA_PARADAS = "Paradas_25_26"   # mesmas planilhas usadas no MTBF
+# Mesmas planilhas usadas no MTBF: Paradas e Desempenho (a disponibilidade vem do Desempenho)
+PLANILHA_PARADAS = "Paradas_25_26"
 ABA_PARADAS = "Paradas_25_26"
-PLANILHA_DISP = "Disponibilidade"
-ABA_DISP = "Disponibilidade"
+PLANILHA_DISP = "Desempenho"
+ABA_DISP = "Desempenho"
+COD_APROVEIT_MOAGEM = "10884"  # código da coluna "Aproveit. tempo Moagem (%)" (o cabeçalho tem quebra de linha)
 
 
 def _parse_datetime(serie):
-    """Aceita AAAA-MM-DD[ HH:MM[:SS]] e DD/MM/AAAA[ HH:MM[:SS]] sem trocar dia e mês."""
-    s_ = serie.astype(str).str.strip()
+    """Aceita AAAA-MM-DD[ HH:MM[:SS]] (com espaço ou 'T') e DD/MM/AAAA[ HH:MM[:SS]]
+    sem trocar dia e mês."""
+    s_ = serie.astype(str).str.strip().str.replace("T", " ", regex=False)
     formatos = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
                 "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y"]
     out = pd.to_datetime(s_, format=formatos[0], errors="coerce")
@@ -667,14 +672,23 @@ def carregar_paradas():
 
 @st.cache_data(ttl=300)
 def carregar_disponibilidade():
+    """Dias efetivos de moagem por dia, a partir de "Aproveit. tempo Moagem (%)" ÷ 100
+    (mesmo método do MTBF: planilha Desempenho, coluna 10884)."""
     gc = get_gspread_client()
     aba = gc.open(PLANILHA_DISP).worksheet(ABA_DISP)
-    df = pd.DataFrame(aba.get_all_records())
-    df.columns = ["Data", "DIAS_MOAGEM"]
-    df["Data"] = _parse_datetime(df["Data"]).dt.normalize()
-    df["DIAS_MOAGEM"] = _para_float(df["DIAS_MOAGEM"])
+    raw = pd.DataFrame(aba.get_all_records())
+
+    # Localiza as colunas pelo nome normalizado (o cabeçalho tem "\n" e o prefixo pode variar)
+    col_data = next(c for c in raw.columns if str(c).strip().lower() == "data")
+    col_aprov = next(c for c in raw.columns if COD_APROVEIT_MOAGEM in str(c))
+
+    df = pd.DataFrame({
+        "Data": _parse_datetime(raw[col_data]).dt.normalize(),
+        # Percentual (0-100) -> fração do dia (0-1), equivalente ao antigo DIAS_MOAGEM
+        "DIAS_MOAGEM": _para_float(raw[col_aprov]) / 100,
+    })
     df = df.dropna(subset=["Data", "DIAS_MOAGEM"])
-    # O histórico pode ter blocos repetidos: mantém 1 registro por dia (igual ao MTBF)
+    # Mantém 1 registro por dia (igual ao MTBF)
     df = df.drop_duplicates(subset="Data", keep="last").sort_values("Data")
     df["HORAS_OPERADAS"] = df["DIAS_MOAGEM"] * 24
     return df.reset_index(drop=True)
@@ -894,9 +908,9 @@ with h2:
 
             D = MTBF ÷ (MTBF + MTTR) = Horas operadas ÷ (Horas operadas + Horas de parada)
 
-            - Horas operadas = Σ (dias efetivos de moagem × 24) da planilha Disponibilidade.
+            - Horas operadas = Σ (Aproveitamento do tempo de moagem ÷ 100 × 24) da planilha Desempenho (coluna 2015 10884).
             - Horas de parada = Σ coluna "Duração (Horas)" das paradas (se vazia, fim − início), pelo dia de início.
-            - Paradas programadas não contam como falha, a menos que o filtro seja marcado.
+            - Paradas programadas contam como falha quando o filtro "Incluir paradas programadas como falha" está marcado (padrão).
             - As paradas usadas aparecem na aba "Detalhes técnicos".
 
             **Paradas consideradas**: todas; somente indústria (exclui clima, incêndio acidental,
