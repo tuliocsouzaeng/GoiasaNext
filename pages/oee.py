@@ -776,10 +776,9 @@ with st.expander("Parâmetros de cálculo (avançado)"):
     qualidade_plano = q_global_plano * q_acucar_plano * q_etanol_plano
     oee_ind_plano = disp_ind_plano * perf_plano * qualidade_plano
     oee_ger_plano = disp_ger_plano * perf_plano * qualidade_plano
-    st.caption(
-        f"Qualidade = {pct(qualidade_plano, 2)} · OEE Industrial = {pct(oee_ind_plano, 2)} · "
-        f"OEE Geral (Indústria e Agrícola) = {pct(oee_ger_plano, 2)}"
-    )
+    st.caption(f"Qualidade = Q Global × Q Açúcar × Q Etanol = {pct(qualidade_plano, 2)}")
+    st.caption(f"OEE Industrial = Disponibilidade Industrial × Performance × Qualidade = {pct(oee_ind_plano, 2)}")
+    st.caption(f"OEE Geral = Disponibilidade Geral × Performance × Qualidade = {pct(oee_ger_plano, 2)}")
 
     meta_manual = st.checkbox("Informar a meta de OEE manualmente (ignora o plano)", value=False)
     meta_oee_manual_pct = st.number_input(
