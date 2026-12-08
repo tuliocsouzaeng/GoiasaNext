@@ -310,13 +310,12 @@ l1c1, l1c2, l1c3, l1c4 = st.columns(4)
 # Linha 2
 l2c1, l2c2, l2c3, l2c4 = st.columns(4)
 
-# Seletor do eixo X (vale para os gráficos de evolução)
+# Seletor do período dos gráficos
 leixo = st.columns(1)[0]
 
 # Linha 3 em diante
 l3c1 = st.columns(1)[0]
 l3bc1 = st.columns(1)[0]
-l4c1, l4c2 = st.columns(2)
 l5c1 = st.columns(1)[0]
 l6c1 = st.columns(1)[0]
 l7c1, l7c2 = st.columns(2)
@@ -413,7 +412,7 @@ with l2c4:
 
 with leixo:
     eixo_label = st.radio(
-        "Eixo X dos gráficos de evolução",
+        "Período dos Gráficos",
         list(OPCOES_EIXO.keys()),
         index=0,  # Safra
         horizontal=True,
@@ -423,62 +422,59 @@ with leixo:
     poucos_pontos = len(evolucao) <= 14
 
 with l3c1:
+    # Detalhamento das horas de parada por tipo, mostrado ao passar o mouse sobre a barra
+    def detalhe_periodo(valor):
+        if falhas.empty:
+            return ""
+        g = (
+            falhas[falhas[chave] == valor]
+            .groupby("Tipo de Parada")["DURACAO_H"]
+            .sum()
+            .sort_values(ascending=False)
+        )
+        return "<br>".join(f"{tipo}: {fmt(h, 1)} h" for tipo, h in g.items())
+
+    detalhes = [detalhe_periodo(v) for v in evolucao[chave]]
+
     fig = go.Figure()
-    fig.add_bar(x=evolucao["Período"], y=evolucao["Falhas"], name="Falhas", yaxis="y2", opacity=0.35)
-    fig.add_trace(
-        go.Scatter(x=evolucao["Período"], y=evolucao["MTBF"], name="MTBF (h)", mode="lines+markers")
+    fig.add_bar(
+        x=evolucao["Período"],
+        y=evolucao["MTBF"],
+        name="MTBF (h)",
+        marker_color="#636EFA",
+        text=[fmt(v, 1) for v in evolucao["MTBF"]] if poucos_pontos else None,
+        textposition="outside",
+    )
+    fig.add_bar(
+        x=evolucao["Período"],
+        y=evolucao["Horas_Parada"],
+        name="Horas de parada (h)",
+        marker_color="#EF553B",
+        visible="legendonly",
+        customdata=detalhes,
+        hovertemplate="<b>%{x}</b><br>Horas de parada: %{y:,.1f} h<br><br>%{customdata}<extra></extra>",
+    )
+    fig.add_bar(
+        x=evolucao["Período"],
+        y=evolucao["HORAS_OPERADAS"],
+        name="Horas operadas (h)",
+        marker_color="#00CC96",
+        visible="legendonly",
     )
     if mtbf is not None:
         fig.add_hline(y=mtbf, line_dash="dash", annotation_text=f"MTBF do período: {fmt(mtbf, 1)} h")
     fig.update_layout(
         title=f"Evolução do MTBF por {eixo_label}",
         xaxis_title=eixo_label,
-        yaxis=dict(title="MTBF (h)"),
-        yaxis2=dict(title="Nº de Falhas", overlaying="y", side="right"),
+        yaxis_title="MTBF (h)",
+        barmode="group",
         legend=dict(orientation="h"),
     )
     fig.update_xaxes(type="category")
     mostrar(fig)
+    st.caption("Clique na legenda para exibir as horas de parada e as horas operadas.")
 
 with l3bc1:
-    if falhas.empty:
-        st.info("Sem paradas para os filtros selecionados.")
-    else:
-        total_periodo = falhas.groupby(chave)["DURACAO_H"].sum().reset_index().sort_values(chave)
-        if chave == "SAFRA":
-            total_periodo["Período"] = total_periodo[chave].astype(str)
-        else:
-            total_periodo["Período"] = total_periodo[chave].dt.strftime("%m/%Y" if chave == "MES" else "%d/%m/%Y")
-
-        # Detalhamento por tipo de parada, mostrado ao passar o mouse sobre a barra
-        def detalhe_periodo(valor):
-            g = (
-                falhas[falhas[chave] == valor]
-                .groupby("Tipo de Parada")["DURACAO_H"]
-                .sum()
-                .sort_values(ascending=False)
-            )
-            return "<br>".join(f"{tipo}: {fmt(h, 1)} h" for tipo, h in g.items())
-
-        total_periodo["Detalhe"] = total_periodo[chave].apply(detalhe_periodo)
-        fig = px.bar(
-            total_periodo,
-            x="Período",
-            y="DURACAO_H",
-            text=[fmt(v, 0) for v in total_periodo["DURACAO_H"]] if poucos_pontos else None,
-            custom_data=["Detalhe"],
-            title=f"Horas de Parada por {eixo_label}",
-            labels={"Período": eixo_label, "DURACAO_H": "Horas de parada (h)"},
-        )
-        fig.update_traces(
-            textposition="outside",
-            hovertemplate="<b>%{x}</b><br>Total: %{y:,.1f} h<br><br>%{customdata[0]}<extra></extra>",
-        )
-        fig.update_xaxes(type="category")
-        fig.update_layout(yaxis_title="Horas de parada (h)")
-        mostrar(fig)
-
-with l4c1:
     fig = px.bar(
         evolucao,
         x="Período",
@@ -491,26 +487,6 @@ with l4c1:
     fig.update_xaxes(type="category")
     fig.update_layout(yaxis_title="MTTR (h)")
     mostrar(fig)
-
-with l4c2:
-    # Comparativo entre safras (respeita período e demais filtros)
-    linhas = []
-    for safra, g in disp_f.groupby("SAFRA"):
-        n = len(falhas[falhas["SAFRA"] == safra])
-        h = g["HORAS_OPERADAS"].sum()
-        linhas.append({"Safra": safra, "MTBF (h)": h / n if n > 0 else None, "Falhas": n})
-    comp_safra = pd.DataFrame(linhas)
-    if not comp_safra.empty:
-        fig = px.bar(
-            comp_safra,
-            x="Safra",
-            y="MTBF (h)",
-            text=comp_safra["MTBF (h)"].round(1),
-            hover_data=["Falhas"],
-            title="MTBF por Safra",
-        )
-        fig.update_traces(textposition="outside")
-        mostrar(fig)
 
 with l5c1:
     t_area = tabela_mtbf(falhas, "AREA", "Área")
