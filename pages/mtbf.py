@@ -535,12 +535,12 @@ with l6c1:
         title="Pareto - 15 Equipamentos com Mais Horas de Parada",
         yaxis=dict(title="Horas de parada"),
         yaxis2=dict(title="Acumulado (%)", overlaying="y", side="right", range=[0, 105]),
-        legend=dict(orientation="h"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
     mostrar(fig)
 
 with l7c1:
-    t_tipo = tabela_mtbf(falhas, "Tipo de Parada", "Tipo de Parada")
+    t_tipo = tabela_mtbf(falhas, "Tipo de Parada", "Tipo de Parada").sort_values("MTBF (h)", ascending=False)
     fig = px.bar(
         t_tipo,
         x="Tipo de Parada",
