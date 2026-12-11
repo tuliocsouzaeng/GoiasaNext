@@ -37,6 +37,7 @@ pages = {
     ],
     "Elétricos":[
         st.Page("pages/motores.py", title="Motores de Baixa Tensão"),
+        st.Page("pages/transformadores.py", title="Transformadores"),
     ],
     "Instrumentação":[
         st.Page("pages/transmissores.py", title="Transmissores"),
