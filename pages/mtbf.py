@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 import os
@@ -30,6 +31,9 @@ TIPO_PROGRAMADA = "PARADA PROGRAMADA"
 TIPOS_EXTERNOS = ["CLIMA", "INCENDIO ACIDENTAL"]  # causas fora do controle da manutenção
 LOCAIS_EXTERNOS = ["FRENTE DE COLHEITA"]  # equipamentos fora do escopo da indústria
 AREAS_EXTERNAS = ["AGRÍCOLA"]  # áreas fora do escopo da indústria (macro-área, antes da barra)
+
+# Colunas da planilha de paradas usadas nos gráficos por equipamento (preenchidas manualmente, podem ter vazios)
+COLUNAS_EQUIPAMENTO = ["Equipamento", "Localização_Real"]
 
 
 # _________________________ Funções auxiliares ______________________________
@@ -72,6 +76,63 @@ def _para_float(serie):
     return pd.to_numeric(s, errors="coerce")
 
 
+def _limpar_texto(serie):
+    """Texto em maiúsculas, sem espaços sobrando; células vazias viram NaN (ficam fora dos gráficos)."""
+    s = serie.astype(str).str.strip().str.replace(r"\s+", " ", regex=True).str.upper()
+    return s.where(~s.isin(["", "NAN", "NONE", "<NA>", "NAT"]))
+
+
+def unir_paradas_divididas(df):
+    """Une lançamentos de uma MESMA parada dividida à meia-noite: um lançamento termina às 23:59 e o
+    seguinte começa às 00:00 do dia seguinte, com a mesma Localização e o mesmo Tipo de Parada.
+    Pode encadear vários dias. A parada unida começa no primeiro lançamento, termina no último e soma as
+    durações. Colunas de texto ficam com o primeiro valor preenchido. Coluna LANCAMENTOS = nº de linhas unidas."""
+    d = df.sort_values("INICIO").reset_index(drop=True)
+    if d.empty:
+        d["LANCAMENTOS"] = 1
+        return d
+    chave = (d["Localização"].astype(str).str.upper() + "|" + d["Tipo de Parada"].astype(str)).to_numpy()
+    termina_2359 = ((d["FIM"].dt.hour == 23) & (d["FIM"].dt.minute == 59)).to_numpy()
+    comeca_0000 = ((d["INICIO"].dt.hour == 0) & (d["INICIO"].dt.minute == 0)).to_numpy()
+    dia_inicio = d["INICIO"].dt.normalize().to_numpy()
+    dia_fim = d["FIM"].dt.normalize().to_numpy()
+
+    candidatas = {}
+    for j in np.flatnonzero(comeca_0000):
+        candidatas.setdefault((chave[j], dia_inicio[j]), []).append(j)
+
+    proximo, usados = {}, set()
+    for i in np.flatnonzero(termina_2359):
+        dia_seguinte = dia_fim[i] + np.timedelta64(1, "D")
+        for j in candidatas.get((chave[i], dia_seguinte), []):
+            if j not in usados and j != i:
+                proximo[i] = j
+                usados.add(j)
+                break
+
+    grupo = np.arange(len(d))
+    for cabeca in range(len(d)):
+        if cabeca in usados:
+            continue
+        atual = cabeca
+        while atual in proximo:
+            atual = proximo[atual]
+            grupo[atual] = grupo[cabeca]
+    d["_grupo"] = grupo
+
+    texto = [c for c in d.columns
+             if c not in ("INICIO", "FIM") and (d[c].dtype == object or pd.api.types.is_string_dtype(d[c]))]
+    d[texto] = d[texto].replace(r"^\s*$", np.nan, regex=True)   # vazio não pode "ganhar" do texto preenchido
+    agg = {c: "first" for c in d.columns if c not in ("_grupo", "INICIO", "FIM", "DURACAO_H")}
+    agg.update({"INICIO": "min", "FIM": "max", "DURACAO_H": "sum"})
+    g = d.groupby("_grupo", sort=False)
+    unido = g.agg(agg)
+    unido["LANCAMENTOS"] = g.size()
+    if "Descrição da Ocorrência" in unido.columns:
+        unido["Descrição da Ocorrência"] = unido["Descrição da Ocorrência"].fillna("")
+    return unido.reset_index(drop=True)
+
+
 @st.cache_resource
 def get_gspread_client():
     GOOGLE_REDE_CREDS = os.getenv("GOOGLE_REDE_CREDS")
@@ -96,6 +157,10 @@ def carregar_paradas():
         df[col] = df[col].astype(str).str.strip()
     df["Tipo de Parada"] = df["Tipo de Parada"].str.upper()
 
+    # Colunas de equipamento (preenchidas manualmente): vazios viram NaN e ficam fora dos gráficos
+    for col in COLUNAS_EQUIPAMENTO:
+        df[col] = _limpar_texto(df[col]) if col in df.columns else np.nan
+
     # Usa a coluna "Duração (Horas)" da planilha (aceita 0,42 / 0.42 / 1.234,5).
     # Se estiver vazia/inválida, usa Fim − Início como reserva.
     dur_calc = (df["FIM"] - df["INICIO"]).dt.total_seconds() / 3600
@@ -105,9 +170,17 @@ def carregar_paradas():
         df["DURACAO_H"] = dur_calc
     df = df[df["DURACAO_H"] > 0]
 
-    # Mantém a coluna original igual à duração efetivamente usada nos indicadores,
-    # para que a tabela e os indicadores sempre batam.
+    # Uma parada que atravessa a meia-noite é lançada em duas (ou mais) linhas: une em uma só parada.
+    # Vale para todos os indicadores e gráficos (nº de falhas, MTBF, MTTR, equipamentos...).
+    df = unir_paradas_divididas(df)
+
+    # Mantém as colunas de data/duração iguais ao que é usado nos indicadores. As colunas de data e
+    # hora separadas e a duração em HH:MM deixam de valer para paradas unidas, por isso saem da tabela.
+    df["Início (Data/Hora)"] = df["INICIO"]
+    df["Fim (Data/Hora)"] = df["FIM"]
     df["Duração (Horas)"] = df["DURACAO_H"]
+    df = df.drop(columns=[c for c in ["Data Início", "Hora Início", "Data Fim", "Hora Fim", "Duração (HH:MM)"]
+                          if c in df.columns])
 
     df["DATA_CONVERTIDA"] = df["INICIO"].dt.normalize()
     df["ANO"] = df["INICIO"].dt.year
@@ -317,6 +390,8 @@ leixo = st.columns(1)[0]
 l3c1 = st.columns(1)[0]
 l3bc1 = st.columns(1)[0]
 l5c1 = st.columns(1)[0]
+l5sel = st.columns(1)[0]
+l5bc1 = st.columns(1)[0]
 l6c1 = st.columns(1)[0]
 l7c1, l7c2 = st.columns(2)
 l8c1 = st.columns(1)[0]
@@ -339,6 +414,9 @@ with l1c1:
         (desmarque o filtro para excluí-las) e as paradas externas (clima, incêndio
         acidental, Frente de Colheita e área Agrícola) ficam de fora.
 
+        Uma parada lançada em duas ou mais linhas por atravessar a meia-noite (uma até 23:59 e a
+        seguinte a partir de 00:00) conta como UMA falha.
+
         Quando se filtra por área, tipo ou equipamento, o tempo operado continua sendo o da indústria inteira.
         """)
 
@@ -350,7 +428,8 @@ with l1c2:
         MTTR = Soma das Durações das Paradas ÷ Número de Falhas
 
         A duração é a coluna "Duração (Horas)" da planilha. Se estiver vazia ou inválida,
-        usa Fim − Início da parada.
+        usa Fim − Início da parada. Em paradas lançadas em mais de uma linha (virada de dia),
+        somam-se as durações das linhas.
         """)
 
 with l1c3:
@@ -368,6 +447,9 @@ with l1c3:
 
 with l1c4:
     st.metric("Total de Falhas", fmt(total_falhas, 0))
+    n_unidas = int((falhas["LANCAMENTOS"] > 1).sum())
+    if n_unidas > 0:
+        st.caption(f"{fmt(n_unidas, 0)} falha(s) lançada(s) em mais de uma linha (virada de dia) contada(s) uma vez.")
 
     with st.popover("Como é calculado?"):
         st.write("""
@@ -376,6 +458,9 @@ with l1c4:
         Por padrão, inclui as paradas programadas (desmarque o filtro para excluí-las)
         e exclui as paradas externas (clima, incêndio acidental, Frente de Colheita
         e área Agrícola).
+
+        Uma parada lançada em duas ou mais linhas por atravessar a meia-noite (uma até 23:59 e a
+        seguinte a partir de 00:00, mesma localização e mesmo tipo) conta como uma só.
         """)
 
 with l2c1:
@@ -501,43 +586,93 @@ with l5c1:
     fig.update_traces(textposition="outside")
     mostrar(fig)
 
+with l5sel:
+    col_equip = st.radio(
+        "Coluna dos gráficos de equipamento",
+        COLUNAS_EQUIPAMENTO,
+        index=0,  # Equipamento
+        horizontal=True,
+    )
+
+# Paradas com a coluna escolhida preenchida (as vazias ficam fora dos dois gráficos de equipamento)
+falhas_equip = falhas.dropna(subset=[col_equip])
+
+
+def legenda_cobertura():
+    st.caption(
+        f"{fmt(len(falhas_equip), 0)} de {fmt(len(falhas), 0)} paradas têm '{col_equip}' preenchido "
+        f"({fmt(len(falhas_equip) / len(falhas) * 100 if len(falhas) else 0, 1)}%). "
+        "As demais ficam fora deste gráfico."
+    )
+
+
+with l5bc1:
+    if falhas_equip.empty:
+        st.info(f"Nenhuma parada com '{col_equip}' preenchido para os filtros selecionados.")
+    else:
+        por_equip = (
+            falhas_equip.groupby(col_equip)
+            .agg(Paradas=("DURACAO_H", "size"), Horas_Parada=("DURACAO_H", "sum"))
+            .reset_index()
+            .sort_values(["Paradas", "Horas_Parada"], ascending=False)
+            .head(15)
+        )
+        por_equip["MTBF (h)"] = horas_operadas / por_equip["Paradas"]
+        por_equip["MTTR (h)"] = por_equip["Horas_Parada"] / por_equip["Paradas"]
+        fig = px.bar(
+            por_equip,
+            x=col_equip,
+            y="Paradas",
+            text="Paradas",
+            hover_data=["Horas_Parada", "MTBF (h)", "MTTR (h)"],
+            title=f"Equipamentos com Mais Paradas - 15 primeiros ({col_equip})",
+        )
+        fig.update_traces(textposition="outside")
+        fig.update_layout(xaxis_title=col_equip, yaxis_title="Número de paradas")
+        mostrar(fig)
+        legenda_cobertura()
+
 with l6c1:
     # Pareto por equipamento (horas de parada)
-    pareto = (
-        falhas.groupby("Localização")
-        .agg(Falhas=("DURACAO_H", "size"), Horas_Parada=("DURACAO_H", "sum"))
-        .reset_index()
-        .sort_values("Horas_Parada", ascending=False)
-        .head(15)
-    )
-    pareto["MTBF (h)"] = horas_operadas / pareto["Falhas"]
-    total_h = falhas["DURACAO_H"].sum()
-    pareto["Acumulado (%)"] = pareto["Horas_Parada"].cumsum() / total_h * 100 if total_h > 0 else 0
-
-    fig = go.Figure()
-    fig.add_bar(
-        x=pareto["Localização"],
-        y=pareto["Horas_Parada"],
-        name="Horas de parada",
-        customdata=pareto[["Falhas", "MTBF (h)"]],
-        hovertemplate="%{x}<br>Horas: %{y:.1f}<br>Falhas: %{customdata[0]}<br>MTBF: %{customdata[1]:.1f} h<extra></extra>",
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=pareto["Localização"],
-            y=pareto["Acumulado (%)"],
-            name="Acumulado (%)",
-            yaxis="y2",
-            mode="lines+markers",
+    if falhas_equip.empty:
+        st.info(f"Nenhuma parada com '{col_equip}' preenchido para os filtros selecionados.")
+    else:
+        pareto = (
+            falhas_equip.groupby(col_equip)
+            .agg(Falhas=("DURACAO_H", "size"), Horas_Parada=("DURACAO_H", "sum"))
+            .reset_index()
+            .sort_values("Horas_Parada", ascending=False)
+            .head(15)
         )
-    )
-    fig.update_layout(
-        title="Pareto - 15 Equipamentos com Mais Horas de Parada",
-        yaxis=dict(title="Horas de parada"),
-        yaxis2=dict(title="Acumulado (%)", overlaying="y", side="right", range=[0, 105]),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-    )
-    mostrar(fig)
+        pareto["MTBF (h)"] = horas_operadas / pareto["Falhas"]
+        total_h = falhas_equip["DURACAO_H"].sum()
+        pareto["Acumulado (%)"] = pareto["Horas_Parada"].cumsum() / total_h * 100 if total_h > 0 else 0
+
+        fig = go.Figure()
+        fig.add_bar(
+            x=pareto[col_equip],
+            y=pareto["Horas_Parada"],
+            name="Horas de parada",
+            customdata=pareto[["Falhas", "MTBF (h)"]],
+            hovertemplate="%{x}<br>Horas: %{y:.1f}<br>Falhas: %{customdata[0]}<br>MTBF: %{customdata[1]:.1f} h<extra></extra>",
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=pareto[col_equip],
+                y=pareto["Acumulado (%)"],
+                name="Acumulado (%)",
+                yaxis="y2",
+                mode="lines+markers",
+            )
+        )
+        fig.update_layout(
+            title=f"Pareto - 15 Equipamentos com Mais Horas de Parada ({col_equip})",
+            yaxis=dict(title="Horas de parada"),
+            yaxis2=dict(title="Acumulado (%)", overlaying="y", side="right", range=[0, 105]),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        mostrar(fig)
+        legenda_cobertura()
 
 with l7c1:
     t_tipo = tabela_mtbf(falhas, "Tipo de Parada", "Tipo de Parada").sort_values("MTBF (h)", ascending=False)
@@ -600,11 +735,12 @@ with l9c1:
         st.dataframe(falhas, height=400)
         st.caption(
             f"{fmt(len(falhas), 0)} parada(s) | "
-            f"Soma da duração: {fmt(falhas['DURACAO_H'].sum(), 1, ' h')}"
+            f"Soma da duração: {fmt(falhas['DURACAO_H'].sum(), 1, ' h')} | "
+            f"Coluna LANCAMENTOS = nº de linhas da planilha unidas em cada parada (virada de dia)"
         )
 
         st.subheader("Aproveitamento do Tempo de Moagem (Dias Efetivos) no Período")
         st.dataframe(disp_f, height=400)
 
-        st.subheader("MTBF por Equipamento")
-        st.dataframe(tabela_mtbf(falhas, "Localização", "Equipamento"), height=400)
+        st.subheader(f"MTBF por Equipamento ({col_equip})")
+        st.dataframe(tabela_mtbf(falhas_equip, col_equip, "Equipamento"), height=400)
