@@ -1255,6 +1255,88 @@ with tab_paradas:
                         height=250,
                     )
 
+            # ---------------- Dados brutos: relação Ações x Paradas ----------------
+            with st.expander("Dados brutos: relação Ações x Paradas"):
+                st.caption(
+                    "Uma linha por par (ação, parada): as colunas da ação vêm da planilha Acoes e as da "
+                    "parada, de Paradas_25_26. Uma ação ligada a várias paradas aparece em várias linhas."
+                )
+                incluir_sem_vinculo = st.checkbox(
+                    "Incluir ações sem parada vinculada", value=False, key="incluir_sem_vinculo_pp"
+                )
+
+                colunas_acao = [
+                    "ID", COL_ID_ANALISE, "ORIGEM_N", "AÇÃO", "EXECUTANTE_N", "FLUXO_N",
+                    "DATA_ABERTURA", "DATA_PRAZO", "DATA_FECHAMENTO", "STATUS", "DIAS_EM_ATRASO", "ANDAMENTO",
+                ]
+                acoes_rel = acoes_ref[[c for c in colunas_acao if c in acoes_ref.columns]].rename(columns={
+                    "ID": "ID_AÇÃO",
+                    "ORIGEM_N": "ORIGEM",
+                    "EXECUTANTE_N": "EXECUTANTE",
+                    "FLUXO_N": "FLUXO",
+                    "DATA_ABERTURA": "ABERTURA",
+                    "DATA_PRAZO": "PRAZO",
+                    "DATA_FECHAMENTO": "FECHAMENTO",
+                })
+                paradas_rel = paradas_tab.rename(columns={
+                    "PARADA_ID": "ID_PARADA",
+                    "INICIO": "INÍCIO DA PARADA",
+                    "FIM": "FIM DA PARADA",
+                    "DURACAO_H": "DURAÇÃO (h)",
+                    "AREA": "ÁREA / SETOR",
+                    "TIPO": "TIPO DE PARADA",
+                    "LOCALIZACAO": "LOCALIZAÇÃO",
+                    "DESCRICAO": "DESCRIÇÃO DA PARADA",
+                })[[
+                    "ID_PARADA", "INÍCIO DA PARADA", "FIM DA PARADA", "DURAÇÃO (h)", "ÁREA / SETOR",
+                    "TIPO DE PARADA", "LOCALIZAÇÃO", "EQUIPAMENTO", "DESCRIÇÃO DA PARADA",
+                ]]
+
+                relacao = (
+                    acoes_rel.merge(
+                        vinculos.rename(columns={"PARADA_ID": "ID_PARADA"}),
+                        left_index=True,
+                        right_on="IDX_ACAO",
+                        how="left" if incluir_sem_vinculo else "inner",
+                    )
+                    .merge(paradas_rel, on="ID_PARADA", how="left")
+                    .drop(columns="IDX_ACAO")
+                    .sort_values(["ID_AÇÃO", "INÍCIO DA PARADA"], ascending=[True, False])
+                    .reset_index(drop=True)
+                )
+                relacao["ID_AÇÃO"] = pd.to_numeric(relacao["ID_AÇÃO"], errors="coerce").astype("Int64")
+
+                st.caption(
+                    f"{len(relacao)} linha(s) · {relacao['ID_AÇÃO'].nunique()} ação(ões) · "
+                    f"{relacao['ID_PARADA'].nunique()} parada(s)"
+                )
+                st.dataframe(
+                    relacao,
+                    height=400,
+                    hide_index=True,
+                    column_config={
+                        "ABERTURA": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                        "PRAZO": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                        "FECHAMENTO": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                        "INÍCIO DA PARADA": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
+                        "FIM DA PARADA": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
+                        "DURAÇÃO (h)": st.column_config.NumberColumn(format="%.2f"),
+                    },
+                )
+
+                relacao_csv = relacao.copy()
+                for coluna in ("ABERTURA", "PRAZO", "FECHAMENTO"):
+                    relacao_csv[coluna] = relacao_csv[coluna].dt.strftime("%d/%m/%Y")
+                for coluna in ("INÍCIO DA PARADA", "FIM DA PARADA"):
+                    relacao_csv[coluna] = relacao_csv[coluna].dt.strftime("%d/%m/%Y %H:%M")
+
+                st.download_button(
+                    "Baixar relação Ações x Paradas (CSV)",
+                    data=relacao_csv.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+                    file_name="relacao_acoes_paradas.csv",
+                    mime="text/csv",
+                )
+
 
 # __________________ Dados Detalhados ______________
 
