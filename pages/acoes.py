@@ -32,6 +32,7 @@ CORES_STATUS = {
 
 SEM_EXECUTANTE = "(Sem executante)"
 SEM_ORIGEM = "(Sem origem)"
+SEM_FLUXO = "(Sem fluxo)"
 
 # Meta de ações concluídas dentro do prazo (%)
 meta_no_prazo = 80
@@ -107,6 +108,10 @@ def carregar_dados():
     executante = df["EXECUTANTE"].astype(str).str.strip()
     executante = executante.where(executante.str.upper() != "CANCELADA", "")
     df["EXECUTANTE_N"] = normalizar_categoria(executante, SEM_EXECUTANTE)
+
+    # Fluxo (OS, Não se aplica, Gestão de Mudanças) padronizado
+    fluxo = df["FLUXO"] if "FLUXO" in df.columns else pd.Series("", index=df.index)
+    df["FLUXO_N"] = normalizar_categoria(fluxo, SEM_FLUXO)
 
     # Campos calculados
     hoje = pd.Timestamp.today().normalize()
@@ -290,6 +295,10 @@ with st.expander("Abrir Filtros"):
         "Selecione o Status",
         ["NO PRAZO", "ATRASADO", "CONCLUÍDO", "CANCELADA"],
     )
+    fluxo_selecionado = st.multiselect(
+        "Selecione o Fluxo",
+        sorted(acoes["FLUXO_N"].unique().tolist()),
+    )
     intervalo_abertura = seletor_periodo(
         "Data de Abertura", "abertura", abertura_min, abertura_max
     )
@@ -312,6 +321,9 @@ if executante_selecionado:
 
 if status_selecionado:
     acoes_filtradas = acoes_filtradas[acoes_filtradas["STATUS"].isin(status_selecionado)]
+
+if fluxo_selecionado:
+    acoes_filtradas = acoes_filtradas[acoes_filtradas["FLUXO_N"].isin(fluxo_selecionado)]
 
 # Abertura
 if intervalo_abertura is not None:
@@ -400,6 +412,7 @@ l7c1 = st.columns(1)[0]
 l8c1 = st.columns(1)[0]
 l9c1 = st.columns(1)[0]
 l10c1 = st.columns(1)[0]
+l_fluxo = st.columns(1)[0]
 
 
 # __________________ Visualização das Informações ______________
@@ -703,6 +716,28 @@ with l10c1:
         st.plotly_chart(fig, use_container_width=True)
 
 
+# Gráfico 8 - Ações por classificação do Fluxo
+with l_fluxo:
+    fluxo_count = (
+        acoes_filtradas["FLUXO_N"]
+        .value_counts()
+        .reset_index()
+    )
+    fluxo_count.columns = ["Fluxo", "Quantidade"]
+
+    fig = px.bar(
+        fluxo_count,
+        x="Fluxo",
+        y="Quantidade",
+        text="Quantidade",
+        title="Ações por Fluxo",
+    )
+    fig.update_traces(textposition="outside", marker_color="#3B82F6")
+    fig.update_layout(showlegend=False)
+
+    st.plotly_chart(fig, use_container_width=True)
+
+
 # __________________ Ações x Paradas (Análise de Pequenas Paradas) ______________
 
 st.divider()
@@ -993,7 +1028,7 @@ with l11c1:
 
         colunas_detalhe = [
             "ID", "ORIGEM_N", "OCORRÊNCIA", "INDICADOR NÍVEL 1", "INDICADOR NÍVEL 2",
-            "DESCRIÇÃO DE PARADA / OCORRÊNCIA", "AÇÃO", "EXECUTANTE_N",
+            "DESCRIÇÃO DE PARADA / OCORRÊNCIA", "AÇÃO", "EXECUTANTE_N", "FLUXO_N",
             "DATA_ABERTURA", "DATA_PRAZO", "DATA_FECHAMENTO", "STATUS",
             "DIAS_CICLO", "DESVIO_PRAZO_DIAS", "DIAS_EM_ATRASO", "ANDAMENTO",
         ]
@@ -1001,6 +1036,7 @@ with l11c1:
             columns={
                 "ORIGEM_N": "ORIGEM",
                 "EXECUTANTE_N": "EXECUTANTE",
+                "FLUXO_N": "FLUXO",
                 "DATA_ABERTURA": "ABERTURA",
                 "DATA_PRAZO": "PRAZO",
                 "DATA_FECHAMENTO": "FECHAMENTO",
