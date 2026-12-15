@@ -262,6 +262,12 @@ def resumir_paradas(linhas):
     return resumo.sort_values("INICIO", ascending=False).reset_index(drop=True)
 
 
+@st.cache_data(ttl=300)
+def carregar_resumo_paradas():
+    """Resumo por parada, calculado uma vez e guardado junto com a carga da planilha."""
+    return resumir_paradas(carregar_paradas())
+
+
 def montar_vinculos(acoes_ref, id_para_raiz):
     """Tabela N x N (ação, parada) a partir da coluna ID_ANÁLISE.
     Também devolve os IDs citados que não existem na planilha de paradas."""
@@ -296,11 +302,16 @@ def agrupar_por(campo, paradas_tab, vinculos, acoes_ref):
             .drop_duplicates([campo, "IDX_ACAO"])
             .merge(acoes_ref[["STATUS"]], left_on="IDX_ACAO", right_index=True)
         )
+        por_acao = por_acao.assign(
+            _aberta=por_acao["STATUS"].isin(STATUS_ABERTOS),
+            _atrasada=por_acao["STATUS"] == "ATRASADO",
+            _concluida=por_acao["STATUS"] == STATUS_CONCLUIDO,
+        )
         acoes_grupo = por_acao.groupby(campo).agg(
             Acoes=("IDX_ACAO", "nunique"),
-            Em_Aberto=("STATUS", lambda s: s.isin(STATUS_ABERTOS).sum()),
-            Atrasadas=("STATUS", lambda s: (s == "ATRASADO").sum()),
-            Concluidas=("STATUS", lambda s: (s == STATUS_CONCLUIDO).sum()),
+            Em_Aberto=("_aberta", "sum"),
+            Atrasadas=("_atrasada", "sum"),
+            Concluidas=("_concluida", "sum"),
         )
 
     tabela = paradas_grupo.join(acoes_grupo)
@@ -871,7 +882,7 @@ with tab_paradas:
             linhas_paradas = None
 
         if linhas_paradas is not None:
-            paradas_tab = resumir_paradas(linhas_paradas)
+            paradas_tab = carregar_resumo_paradas()
             id_para_raiz = dict(zip(linhas_paradas["ID_LINHA"], linhas_paradas["PARADA_ID"]))
             acoes_ref = acoes_filtradas
             vinculos, ids_invalidos = montar_vinculos(acoes_ref, id_para_raiz)
