@@ -616,6 +616,57 @@ def _para_float(serie):
     return pd.to_numeric(s, errors="coerce")
 
 
+def unir_paradas_divididas(df):
+    """Une lançamentos de uma MESMA parada dividida à meia-noite: um lançamento termina às 23:59 e o
+    seguinte começa às 00:00 do dia seguinte, com a mesma Localização e o mesmo Tipo de Parada.
+    Pode encadear vários dias. A parada unida começa no primeiro lançamento, termina no último e soma as
+    durações. Colunas de texto ficam com o primeiro valor preenchido. Coluna LANCAMENTOS = nº de linhas unidas."""
+    d = df.sort_values("INICIO").reset_index(drop=True)
+    if d.empty:
+        d["LANCAMENTOS"] = 1
+        return d
+    chave = (d["Localização"].astype(str).str.upper() + "|" + d["Tipo de Parada"].astype(str)).to_numpy()
+    termina_2359 = ((d["FIM"].dt.hour == 23) & (d["FIM"].dt.minute == 59)).to_numpy()
+    comeca_0000 = ((d["INICIO"].dt.hour == 0) & (d["INICIO"].dt.minute == 0)).to_numpy()
+    dia_inicio = d["INICIO"].dt.normalize().to_numpy()
+    dia_fim = d["FIM"].dt.normalize().to_numpy()
+
+    candidatas = {}
+    for j in np.flatnonzero(comeca_0000):
+        candidatas.setdefault((chave[j], dia_inicio[j]), []).append(j)
+
+    proximo, usados = {}, set()
+    for i in np.flatnonzero(termina_2359):
+        dia_seguinte = dia_fim[i] + np.timedelta64(1, "D")
+        for j in candidatas.get((chave[i], dia_seguinte), []):
+            if j not in usados and j != i:
+                proximo[i] = j
+                usados.add(j)
+                break
+
+    grupo = np.arange(len(d))
+    for cabeca in range(len(d)):
+        if cabeca in usados:
+            continue
+        atual = cabeca
+        while atual in proximo:
+            atual = proximo[atual]
+            grupo[atual] = grupo[cabeca]
+    d["_grupo"] = grupo
+
+    texto = [c for c in d.columns
+             if c not in ("INICIO", "FIM") and (d[c].dtype == object or pd.api.types.is_string_dtype(d[c]))]
+    d[texto] = d[texto].replace(r"^\s*$", np.nan, regex=True)   # vazio não pode "ganhar" do texto preenchido
+    agg = {c: "first" for c in d.columns if c not in ("_grupo", "INICIO", "FIM", "DURACAO_H")}
+    agg.update({"INICIO": "min", "FIM": "max", "DURACAO_H": "sum"})
+    g = d.groupby("_grupo", sort=False)
+    unido = g.agg(agg)
+    unido["LANCAMENTOS"] = g.size()
+    if "Descrição da Ocorrência" in unido.columns:
+        unido["Descrição da Ocorrência"] = unido["Descrição da Ocorrência"].fillna("")
+    return unido.reset_index(drop=True)
+
+
 @st.cache_resource
 def get_gspread_client():
     GOOGLE_REDE_CREDS = os.getenv("GOOGLE_REDE_CREDS")
@@ -666,7 +717,13 @@ def carregar_paradas():
         df["DURACAO_H"] = dur_calc
     df = df[df["DURACAO_H"] > 0]
 
-    # Mantém a coluna original igual à duração efetivamente usada nos indicadores
+    # Uma parada que atravessa a meia-noite é lançada em duas (ou mais) linhas: une em uma só parada
+    # (mesma regra do MTBF; nº de falhas, MTBF e MTTR contam uma vez).
+    df = unir_paradas_divididas(df)
+
+    # Mantém as colunas iguais ao que é usado nos indicadores
+    df["Início (Data/Hora)"] = df["INICIO"]
+    df["Fim (Data/Hora)"] = df["FIM"]
     df["Duração (Horas)"] = df["DURACAO_H"]
 
     df["DATA_CONVERTIDA"] = df["INICIO"].dt.normalize()
