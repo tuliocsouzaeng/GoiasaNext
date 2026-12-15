@@ -404,15 +404,18 @@ l2c1, l2c2, l2c3 = st.columns(3)
 # Linha 3
 l3c1, l3c2, l3c3 = st.columns(3)
 
-# Linhas de gráficos
-l4c1 = st.columns(1)[0]
-l5c1 = st.columns(1)[0]
-l6c1 = st.columns(1)[0]
-l7c1 = st.columns(1)[0]
-l8c1 = st.columns(1)[0]
-l9c1 = st.columns(1)[0]
-l10c1 = st.columns(1)[0]
-l_fluxo = st.columns(1)[0]
+# Abas (logo após os cards de indicadores)
+tab_geral, tab_paradas = st.tabs(["Informações Gerais", "Ações por Parada"])
+
+# Linhas de gráficos (dentro da aba "Informações Gerais")
+l4c1 = tab_geral.container()
+l5c1 = tab_geral.container()
+l6c1 = tab_geral.container()
+l7c1 = tab_geral.container()
+l8c1 = tab_geral.container()
+l9c1 = tab_geral.container()
+l10c1 = tab_geral.container()
+l_fluxo = tab_geral.container()
 
 
 # __________________ Visualização das Informações ______________
@@ -740,233 +743,233 @@ with l_fluxo:
 
 # __________________ Ações x Paradas (Análise de Pequenas Paradas) ______________
 
-st.divider()
-st.subheader("Ações x Paradas — Análise de Pequenas Paradas")
+with tab_paradas:
+    st.subheader("Ações x Paradas — Análise de Pequenas Paradas")
 
-acoes_pp = acoes_filtradas[
-    acoes_filtradas["ORIGEM_N"].str.strip().str.casefold() == ORIGEM_PEQUENAS_PARADAS
-]
+    acoes_pp = acoes_filtradas[
+        acoes_filtradas["ORIGEM_N"].str.strip().str.casefold() == ORIGEM_PEQUENAS_PARADAS
+    ]
 
-if acoes_pp.empty:
-    st.info("Nenhuma ação de 'Análise de Pequenas Paradas' no filtro selecionado.")
-else:
-    try:
-        paradas = carregar_paradas()
-    except Exception as erro:
-        st.error(f"Não foi possível carregar a planilha de paradas: {erro}")
-        paradas = None
+    if acoes_pp.empty:
+        st.info("Nenhuma ação de 'Análise de Pequenas Paradas' no filtro selecionado.")
+    else:
+        try:
+            paradas = carregar_paradas()
+        except Exception as erro:
+            st.error(f"Não foi possível carregar a planilha de paradas: {erro}")
+            paradas = None
 
-    if paradas is not None:
-        vinculos = vincular_acoes_paradas(acoes_pp, paradas)
+        if paradas is not None:
+            vinculos = vincular_acoes_paradas(acoes_pp, paradas)
 
-        qtd_pp = len(acoes_pp)
-        qtd_vinculadas = vinculos["IDX_ACAO"].nunique()
-        st.caption(
-            f"{qtd_vinculadas} de {qtd_pp} ações de Pequenas Paradas foram vinculadas a uma falha. "
-            "O vínculo compara a descrição da ação com a 'Descrição da Ocorrência' das paradas "
-            "(ignorando maiúsculas, acentos e pontuação; textos muito parecidos aparecem como 'Aproximada'). "
-            "Os filtros acima também valem para esta seção."
-        )
-
-        if vinculos.empty:
-            st.info("Nenhuma ação pôde ser vinculada a uma parada.")
-        else:
-            # --- Resumo por falha -------------------------------------------------
-            v = vinculos.merge(
-                acoes_pp[["STATUS"]], left_on="IDX_ACAO", right_index=True, how="left"
-            )
-            resumo_acoes = (
-                v.groupby("CHAVE")
-                .agg(
-                    Acoes=("IDX_ACAO", "nunique"),
-                    Em_Aberto=("STATUS", lambda s: s.isin(STATUS_ABERTOS).sum()),
-                    Atrasadas=("STATUS", lambda s: (s == "ATRASADO").sum()),
-                )
+            qtd_pp = len(acoes_pp)
+            qtd_vinculadas = vinculos["IDX_ACAO"].nunique()
+            st.caption(
+                f"{qtd_vinculadas} de {qtd_pp} ações de Pequenas Paradas foram vinculadas a uma falha. "
+                "O vínculo compara a descrição da ação com a 'Descrição da Ocorrência' das paradas "
+                "(ignorando maiúsculas, acentos e pontuação; textos muito parecidos aparecem como 'Aproximada'). "
+                "Os filtros acima também valem para esta seção."
             )
 
-            paradas_falha = paradas[paradas["CHAVE"].isin(resumo_acoes.index)]
-            resumo_paradas = paradas_falha.groupby("CHAVE").agg(
-                Falha=(COL_DESC_PARADA, lambda s: s.value_counts().idxmax()),
-                Area=("Área / Setor", lambda s: s.value_counts().idxmax()),
-                Ocorrencias=("CHAVE", "size"),
-                Horas_Paradas=("DURACAO_H", "sum"),
-                Ultima_Ocorrencia=("INICIO", "max"),
-            )
-
-            tabela_falhas = (
-                resumo_paradas.join(resumo_acoes)
-                .reset_index()
-                .sort_values(["Horas_Paradas", "Ocorrencias"], ascending=False)
-                .reset_index(drop=True)
-            )
-            tabela_falhas["Horas_Paradas"] = tabela_falhas["Horas_Paradas"].round(1)
-
-            busca = st.text_input(
-                "Buscar falha",
-                placeholder="Digite parte da descrição (ex.: caldeira, esteira, picador)",
-                key="busca_falha_pp",
-            )
-            if busca.strip():
-                termo = normalizar_texto(busca)
-                tabela_falhas = tabela_falhas[
-                    tabela_falhas["Falha"].map(normalizar_texto).str.contains(termo, regex=False)
-                ].reset_index(drop=True)
-
-            if tabela_falhas.empty:
-                st.info("Nenhuma falha encontrada para essa busca.")
+            if vinculos.empty:
+                st.info("Nenhuma ação pôde ser vinculada a uma parada.")
             else:
-                st.markdown("**Selecione uma falha** (clique na linha) para ver as ações relacionadas:")
-                exibicao = tabela_falhas[
-                    ["Falha", "Area", "Ocorrencias", "Horas_Paradas", "Ultima_Ocorrencia",
-                     "Acoes", "Em_Aberto", "Atrasadas"]
-                ].rename(columns={
-                    "Area": "Área / Setor",
-                    "Ocorrencias": "Ocorrências",
-                    "Horas_Paradas": "Horas paradas",
-                    "Ultima_Ocorrencia": "Última ocorrência",
-                    "Acoes": "Ações",
-                    "Em_Aberto": "Em aberto",
-                })
-
-                config_colunas = {
-                    "Falha": st.column_config.TextColumn(width="large"),
-                    "Última ocorrência": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
-                }
-
-                linha_escolhida = None
-                try:
-                    evento = st.dataframe(
-                        exibicao,
-                        hide_index=True,
-                        height=350,
-                        column_config=config_colunas,
-                        on_select="rerun",
-                        selection_mode="single-row",
-                        key="tabela_falhas_pp",
+                # --- Resumo por falha -------------------------------------------------
+                v = vinculos.merge(
+                    acoes_pp[["STATUS"]], left_on="IDX_ACAO", right_index=True, how="left"
+                )
+                resumo_acoes = (
+                    v.groupby("CHAVE")
+                    .agg(
+                        Acoes=("IDX_ACAO", "nunique"),
+                        Em_Aberto=("STATUS", lambda s: s.isin(STATUS_ABERTOS).sum()),
+                        Atrasadas=("STATUS", lambda s: (s == "ATRASADO").sum()),
                     )
-                    if evento.selection.rows:
-                        linha_escolhida = evento.selection.rows[0]
-                except TypeError:
-                    # Versões antigas do Streamlit (sem seleção em tabela): usa lista suspensa
-                    st.dataframe(exibicao, hide_index=True, height=350, column_config=config_colunas)
-                    escolha = st.selectbox(
-                        "Falha", [None] + list(range(len(tabela_falhas))),
-                        format_func=lambda i: "Selecione..." if i is None else tabela_falhas.loc[i, "Falha"][:120],
-                        key="select_falha_pp",
-                    )
-                    linha_escolhida = escolha
+                )
 
-                # --- Painel da falha selecionada -------------------------------------
-                if linha_escolhida is None or linha_escolhida >= len(tabela_falhas):
-                    st.info("Selecione uma falha na tabela para abrir o painel de ações relacionadas.")
+                paradas_falha = paradas[paradas["CHAVE"].isin(resumo_acoes.index)]
+                resumo_paradas = paradas_falha.groupby("CHAVE").agg(
+                    Falha=(COL_DESC_PARADA, lambda s: s.value_counts().idxmax()),
+                    Area=("Área / Setor", lambda s: s.value_counts().idxmax()),
+                    Ocorrencias=("CHAVE", "size"),
+                    Horas_Paradas=("DURACAO_H", "sum"),
+                    Ultima_Ocorrencia=("INICIO", "max"),
+                )
+
+                tabela_falhas = (
+                    resumo_paradas.join(resumo_acoes)
+                    .reset_index()
+                    .sort_values(["Horas_Paradas", "Ocorrencias"], ascending=False)
+                    .reset_index(drop=True)
+                )
+                tabela_falhas["Horas_Paradas"] = tabela_falhas["Horas_Paradas"].round(1)
+
+                busca = st.text_input(
+                    "Buscar falha",
+                    placeholder="Digite parte da descrição (ex.: caldeira, esteira, picador)",
+                    key="busca_falha_pp",
+                )
+                if busca.strip():
+                    termo = normalizar_texto(busca)
+                    tabela_falhas = tabela_falhas[
+                        tabela_falhas["Falha"].map(normalizar_texto).str.contains(termo, regex=False)
+                    ].reset_index(drop=True)
+
+                if tabela_falhas.empty:
+                    st.info("Nenhuma falha encontrada para essa busca.")
                 else:
-                    falha = tabela_falhas.iloc[linha_escolhida]
-                    chave = falha["CHAVE"]
+                    st.markdown("**Selecione uma falha** (clique na linha) para ver as ações relacionadas:")
+                    exibicao = tabela_falhas[
+                        ["Falha", "Area", "Ocorrencias", "Horas_Paradas", "Ultima_Ocorrencia",
+                         "Acoes", "Em_Aberto", "Atrasadas"]
+                    ].rename(columns={
+                        "Area": "Área / Setor",
+                        "Ocorrencias": "Ocorrências",
+                        "Horas_Paradas": "Horas paradas",
+                        "Ultima_Ocorrencia": "Última ocorrência",
+                        "Acoes": "Ações",
+                        "Em_Aberto": "Em aberto",
+                    })
 
-                    with st.container(border=True):
-                        st.markdown(f"### 🔧 {falha['Falha']}")
-                        st.caption(f"Área / Setor: {falha['Area']}")
+                    config_colunas = {
+                        "Falha": st.column_config.TextColumn(width="large"),
+                        "Última ocorrência": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
+                    }
 
-                        pc1, pc2, pc3, pc4 = st.columns(4)
-                        pc1.metric("Ocorrências da parada", int(falha["Ocorrencias"]))
-                        pc2.metric("Horas paradas", f"{falha['Horas_Paradas']:.1f} h")
-                        pc3.metric("Ações relacionadas", int(falha["Acoes"]))
-                        pc4.metric(
-                            "Em aberto / Atrasadas",
-                            f"{int(falha['Em_Aberto'])} / {int(falha['Atrasadas'])}",
+                    linha_escolhida = None
+                    try:
+                        evento = st.dataframe(
+                            exibicao,
+                            hide_index=True,
+                            height=350,
+                            column_config=config_colunas,
+                            on_select="rerun",
+                            selection_mode="single-row",
+                            key="tabela_falhas_pp",
                         )
+                        if evento.selection.rows:
+                            linha_escolhida = evento.selection.rows[0]
+                    except TypeError:
+                        # Versões antigas do Streamlit (sem seleção em tabela): usa lista suspensa
+                        st.dataframe(exibicao, hide_index=True, height=350, column_config=config_colunas)
+                        escolha = st.selectbox(
+                            "Falha", [None] + list(range(len(tabela_falhas))),
+                            format_func=lambda i: "Selecione..." if i is None else tabela_falhas.loc[i, "Falha"][:120],
+                            key="select_falha_pp",
+                        )
+                        linha_escolhida = escolha
 
-                        aba_acoes, aba_paradas = st.tabs(["Ações relacionadas", "Ocorrências da parada"])
+                    # --- Painel da falha selecionada -------------------------------------
+                    if linha_escolhida is None or linha_escolhida >= len(tabela_falhas):
+                        st.info("Selecione uma falha na tabela para abrir o painel de ações relacionadas.")
+                    else:
+                        falha = tabela_falhas.iloc[linha_escolhida]
+                        chave = falha["CHAVE"]
 
-                        with aba_acoes:
-                            v_falha = vinculos[vinculos["CHAVE"] == chave]
-                            acoes_falha = (
-                                acoes_pp.loc[v_falha["IDX_ACAO"]]
-                                .join(v_falha.set_index("IDX_ACAO")[["CORRESPONDENCIA", "SIMILARIDADE"]])
-                                .sort_values("DATA_PRAZO")
+                        with st.container(border=True):
+                            st.markdown(f"### 🔧 {falha['Falha']}")
+                            st.caption(f"Área / Setor: {falha['Area']}")
+
+                            pc1, pc2, pc3, pc4 = st.columns(4)
+                            pc1.metric("Ocorrências da parada", int(falha["Ocorrencias"]))
+                            pc2.metric("Horas paradas", f"{falha['Horas_Paradas']:.1f} h")
+                            pc3.metric("Ações relacionadas", int(falha["Acoes"]))
+                            pc4.metric(
+                                "Em aberto / Atrasadas",
+                                f"{int(falha['Em_Aberto'])} / {int(falha['Atrasadas'])}",
                             )
 
-                            if (acoes_falha["CORRESPONDENCIA"] == "Aproximada").any():
-                                st.caption(
-                                    "ℹ️ Ações marcadas como *Aproximada* têm descrição parecida, "
-                                    "mas não idêntica, à da parada. Confira antes de usar."
+                            aba_acoes, aba_paradas = st.tabs(["Ações relacionadas", "Ocorrências da parada"])
+
+                            with aba_acoes:
+                                v_falha = vinculos[vinculos["CHAVE"] == chave]
+                                acoes_falha = (
+                                    acoes_pp.loc[v_falha["IDX_ACAO"]]
+                                    .join(v_falha.set_index("IDX_ACAO")[["CORRESPONDENCIA", "SIMILARIDADE"]])
+                                    .sort_values("DATA_PRAZO")
                                 )
 
-                            for _, acao in acoes_falha.iterrows():
-                                icone = ICONE_STATUS.get(acao["STATUS"], "⚫")
-                                titulo = " ".join(str(acao["AÇÃO"]).split())
-                                if len(titulo) > 110:
-                                    titulo = titulo[:107] + "..."
-                                with st.expander(f"{icone} {acao['STATUS']} — {titulo}"):
-                                    st.markdown(f"**Ação:** {acao['AÇÃO']}")
-                                    d1, d2, d3, d4 = st.columns(4)
-                                    d1.write(f"**Executante**\n\n{acao['EXECUTANTE_N']}")
-                                    d2.write(
-                                        "**Abertura**\n\n"
-                                        + (acao["DATA_ABERTURA"].strftime("%d/%m/%Y") if pd.notna(acao["DATA_ABERTURA"]) else "—")
-                                    )
-                                    d3.write(
-                                        "**Prazo**\n\n"
-                                        + (acao["DATA_PRAZO"].strftime("%d/%m/%Y") if pd.notna(acao["DATA_PRAZO"]) else "—")
-                                    )
-                                    d4.write(
-                                        "**Fechamento**\n\n"
-                                        + (acao["DATA_FECHAMENTO"].strftime("%d/%m/%Y") if pd.notna(acao["DATA_FECHAMENTO"]) else "—")
-                                    )
-                                    if pd.notna(acao["DIAS_EM_ATRASO"]):
-                                        st.warning(f"Em atraso há {int(acao['DIAS_EM_ATRASO'])} dias.")
-                                    andamento = str(acao.get("ANDAMENTO", "")).strip()
-                                    if andamento and andamento.lower() != "nan":
-                                        st.markdown(f"**Andamento:** {andamento}")
+                                if (acoes_falha["CORRESPONDENCIA"] == "Aproximada").any():
                                     st.caption(
-                                        f"ID da ação: {acao['ID']:.0f}" if pd.notna(acao["ID"]) else "ID da ação: —"
+                                        "ℹ️ Ações marcadas como *Aproximada* têm descrição parecida, "
+                                        "mas não idêntica, à da parada. Confira antes de usar."
                                     )
-                                    if acao["CORRESPONDENCIA"] == "Aproximada":
-                                        st.caption(f"Vínculo aproximado ({acao['SIMILARIDADE']:.0%} de similaridade).")
 
-                        with aba_paradas:
-                            ocorrencias = (
-                                paradas[paradas["CHAVE"] == chave]
-                                .sort_values("INICIO", ascending=False)
-                                [["INICIO", "FIM", "DURACAO_H", "Área / Setor", "Tipo de Parada",
-                                  "Equipamento", COL_DESC_PARADA]]
-                                .rename(columns={
-                                    "INICIO": "Início",
-                                    "FIM": "Fim",
-                                    "DURACAO_H": "Duração (h)",
-                                    COL_DESC_PARADA: "Descrição da Ocorrência",
-                                })
-                            )
-                            st.dataframe(
-                                ocorrencias,
-                                hide_index=True,
-                                height=300,
-                                column_config={
-                                    "Início": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
-                                    "Fim": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
-                                    "Duração (h)": st.column_config.NumberColumn(format="%.2f"),
-                                },
-                            )
+                                for _, acao in acoes_falha.iterrows():
+                                    icone = ICONE_STATUS.get(acao["STATUS"], "⚫")
+                                    titulo = " ".join(str(acao["AÇÃO"]).split())
+                                    if len(titulo) > 110:
+                                        titulo = titulo[:107] + "..."
+                                    with st.expander(f"{icone} {acao['STATUS']} — {titulo}"):
+                                        st.markdown(f"**Ação:** {acao['AÇÃO']}")
+                                        d1, d2, d3, d4 = st.columns(4)
+                                        d1.write(f"**Executante**\n\n{acao['EXECUTANTE_N']}")
+                                        d2.write(
+                                            "**Abertura**\n\n"
+                                            + (acao["DATA_ABERTURA"].strftime("%d/%m/%Y") if pd.notna(acao["DATA_ABERTURA"]) else "—")
+                                        )
+                                        d3.write(
+                                            "**Prazo**\n\n"
+                                            + (acao["DATA_PRAZO"].strftime("%d/%m/%Y") if pd.notna(acao["DATA_PRAZO"]) else "—")
+                                        )
+                                        d4.write(
+                                            "**Fechamento**\n\n"
+                                            + (acao["DATA_FECHAMENTO"].strftime("%d/%m/%Y") if pd.notna(acao["DATA_FECHAMENTO"]) else "—")
+                                        )
+                                        if pd.notna(acao["DIAS_EM_ATRASO"]):
+                                            st.warning(f"Em atraso há {int(acao['DIAS_EM_ATRASO'])} dias.")
+                                        andamento = str(acao.get("ANDAMENTO", "")).strip()
+                                        if andamento and andamento.lower() != "nan":
+                                            st.markdown(f"**Andamento:** {andamento}")
+                                        st.caption(
+                                            f"ID da ação: {acao['ID']:.0f}" if pd.notna(acao["ID"]) else "ID da ação: —"
+                                        )
+                                        if acao["CORRESPONDENCIA"] == "Aproximada":
+                                            st.caption(f"Vínculo aproximado ({acao['SIMILARIDADE']:.0%} de similaridade).")
 
-        # --- Ações sem parada vinculada (transparência) ------------------------
-        sem_vinculo = acoes_pp[~acoes_pp.index.isin(vinculos["IDX_ACAO"])]
-        if not sem_vinculo.empty:
-            with st.expander(f"Ações de Pequenas Paradas sem parada vinculada ({len(sem_vinculo)})"):
-                st.caption(
-                    "Sem descrição de parada preenchida ou com texto que não corresponde a nenhuma "
-                    "'Descrição da Ocorrência'. Ajustar o texto na planilha de Ações faz o vínculo aparecer."
-                )
-                st.dataframe(
-                    sem_vinculo[["ID", "OCORRÊNCIA", COL_DESC_ACAO, "AÇÃO", "EXECUTANTE_N", "STATUS"]]
-                    .rename(columns={"EXECUTANTE_N": "EXECUTANTE"}),
-                    hide_index=True,
-                    height=300,
-                )
+                            with aba_paradas:
+                                ocorrencias = (
+                                    paradas[paradas["CHAVE"] == chave]
+                                    .sort_values("INICIO", ascending=False)
+                                    [["INICIO", "FIM", "DURACAO_H", "Área / Setor", "Tipo de Parada",
+                                      "Equipamento", COL_DESC_PARADA]]
+                                    .rename(columns={
+                                        "INICIO": "Início",
+                                        "FIM": "Fim",
+                                        "DURACAO_H": "Duração (h)",
+                                        COL_DESC_PARADA: "Descrição da Ocorrência",
+                                    })
+                                )
+                                st.dataframe(
+                                    ocorrencias,
+                                    hide_index=True,
+                                    height=300,
+                                    column_config={
+                                        "Início": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
+                                        "Fim": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
+                                        "Duração (h)": st.column_config.NumberColumn(format="%.2f"),
+                                    },
+                                )
+
+            # --- Ações sem parada vinculada (transparência) ------------------------
+            sem_vinculo = acoes_pp[~acoes_pp.index.isin(vinculos["IDX_ACAO"])]
+            if not sem_vinculo.empty:
+                with st.expander(f"Ações de Pequenas Paradas sem parada vinculada ({len(sem_vinculo)})"):
+                    st.caption(
+                        "Sem descrição de parada preenchida ou com texto que não corresponde a nenhuma "
+                        "'Descrição da Ocorrência'. Ajustar o texto na planilha de Ações faz o vínculo aparecer."
+                    )
+                    st.dataframe(
+                        sem_vinculo[["ID", "OCORRÊNCIA", COL_DESC_ACAO, "AÇÃO", "EXECUTANTE_N", "STATUS"]]
+                        .rename(columns={"EXECUTANTE_N": "EXECUTANTE"}),
+                        hide_index=True,
+                        height=300,
+                    )
 
 
 # __________________ Dados Detalhados ______________
 
-l11c1 = st.columns(1)[0]
+l11c1 = tab_geral.container()
 
 with l11c1:
     with st.expander("Mais Detalhes"):
