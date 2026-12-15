@@ -261,6 +261,14 @@ with st.expander("Abrir Filtros"):
         "Selecione o Equipamento (Localização)",
         sorted(paradas["Localização"].dropna().unique().tolist()),
     )
+    equip_col_selecionado = st.multiselect(
+        "Selecione o Equipamento (coluna Equipamento)",
+        sorted(paradas["Equipamento"].dropna().unique().tolist()),
+    )
+    localreal_selecionado = st.multiselect(
+        "Selecione a Localização Real (coluna Localização_Real)",
+        sorted(paradas["Localização_Real"].dropna().unique().tolist()),
+    )
     incluir_programadas = st.checkbox(
         "Incluir paradas programadas como falha", value=True
     )
@@ -297,6 +305,10 @@ if area_selecionada:
     paradas_f = paradas_f[paradas_f["Área / Setor"].isin(area_selecionada)]
 if equipamento_selecionado:
     paradas_f = paradas_f[paradas_f["Localização"].isin(equipamento_selecionado)]
+if equip_col_selecionado:
+    paradas_f = paradas_f[paradas_f["Equipamento"].isin(equip_col_selecionado)]
+if localreal_selecionado:
+    paradas_f = paradas_f[paradas_f["Localização_Real"].isin(localreal_selecionado)]
 
 # Exclusão de externas: vale para falhas E para paradas programadas
 if excluir_externas:
@@ -587,12 +599,16 @@ with l5c1:
     mostrar(fig)
 
 with l5sel:
-    col_equip = st.radio(
-        "Coluna dos gráficos de equipamento",
-        COLUNAS_EQUIPAMENTO,
-        index=0,  # Equipamento
-        horizontal=True,
-    )
+    sel_c1, sel_c2 = st.columns([1, 1])
+    with sel_c1:
+        col_equip = st.radio(
+            "Coluna dos gráficos de equipamento",
+            COLUNAS_EQUIPAMENTO,
+            index=0,  # Equipamento
+            horizontal=True,
+        )
+    with sel_c2:
+        top_n = st.slider("Quantidade de itens nos gráficos", min_value=5, max_value=50, value=15, step=1)
 
 # Paradas com a coluna escolhida preenchida (as vazias ficam fora dos dois gráficos de equipamento)
 falhas_equip = falhas.dropna(subset=[col_equip])
@@ -615,7 +631,7 @@ with l5bc1:
             .agg(Paradas=("DURACAO_H", "size"), Horas_Parada=("DURACAO_H", "sum"))
             .reset_index()
             .sort_values(["Paradas", "Horas_Parada"], ascending=False)
-            .head(15)
+            .head(top_n)
         )
         por_equip["MTBF (h)"] = horas_operadas / por_equip["Paradas"]
         por_equip["MTTR (h)"] = por_equip["Horas_Parada"] / por_equip["Paradas"]
@@ -625,7 +641,7 @@ with l5bc1:
             y="Paradas",
             text="Paradas",
             hover_data=["Horas_Parada", "MTBF (h)", "MTTR (h)"],
-            title=f"Equipamentos com Mais Paradas - 15 primeiros ({col_equip})",
+            title=f"Número de paradas por {col_equip}",
         )
         fig.update_traces(textposition="outside")
         fig.update_layout(xaxis_title=col_equip, yaxis_title="Número de paradas")
@@ -642,7 +658,7 @@ with l6c1:
             .agg(Falhas=("DURACAO_H", "size"), Horas_Parada=("DURACAO_H", "sum"))
             .reset_index()
             .sort_values("Horas_Parada", ascending=False)
-            .head(15)
+            .head(top_n)
         )
         pareto["MTBF (h)"] = horas_operadas / pareto["Falhas"]
         total_h = falhas_equip["DURACAO_H"].sum()
@@ -666,7 +682,7 @@ with l6c1:
             )
         )
         fig.update_layout(
-            title=f"Pareto - 15 Equipamentos com Mais Horas de Parada ({col_equip})",
+            title=f"Horas de paradas por {col_equip}",
             yaxis=dict(title="Horas de parada"),
             yaxis2=dict(title="Acumulado (%)", overlaying="y", side="right", range=[0, 105]),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
