@@ -313,6 +313,11 @@ def agrupar_por(campo, paradas_tab, vinculos, acoes_ref):
     )
 
 
+def truncar_texto(texto, limite):
+    texto = " ".join(str(texto).split())
+    return texto if len(texto) <= limite else texto[: limite - 3] + "..."
+
+
 def formatar_data(valor):
     return valor.strftime("%d/%m/%Y") if pd.notna(valor) else "—"
 
@@ -1017,84 +1022,203 @@ with tab_paradas:
                 )
                 acoes_vinc = acoes_ref.join(por_acao_all, how="inner")
 
-                g1, g2, g3, g4 = st.columns(4)
-                g1.metric("Paradas com ação", vinculos["PARADA_ID"].nunique())
-                g2.metric("Ações vinculadas", len(acoes_vinc))
-                g3.metric(
-                    "Ações compartilhadas",
-                    int((acoes_vinc["Paradas"] > 1).sum()),
-                    help="Ações que resolvem mais de uma parada.",
-                )
-                g4.metric("Atrasadas vinculadas", int((acoes_vinc["STATUS"] == "ATRASADO").sum()))
+                ids_paradas_cobertas = vinculos["PARADA_ID"].unique()
+                horas_cobertas = float(horas_parada.reindex(ids_paradas_cobertas).sum())
 
-                st.markdown("**Ações atrasadas de maior impacto** (horas das paradas que elas resolvem)")
-                atrasadas_vinc = (
-                    acoes_vinc[acoes_vinc["STATUS"] == "ATRASADO"]
-                    .sort_values("Horas", ascending=False)
-                    .head(15)
-                )
-                if atrasadas_vinc.empty:
-                    st.caption("Nenhuma ação atrasada vinculada.")
-                else:
-                    st.dataframe(
-                        atrasadas_vinc[
-                            ["ID", "AÇÃO", "EXECUTANTE_N", "DATA_PRAZO", "DIAS_EM_ATRASO", "Paradas", "Horas"]
-                        ].rename(columns={
-                            "EXECUTANTE_N": "EXECUTANTE",
-                            "DATA_PRAZO": "PRAZO",
-                            "DIAS_EM_ATRASO": "DIAS EM ATRASO",
-                            "Horas": "HORAS PARADAS",
-                        }),
-                        hide_index=True,
-                        column_config={
-                            "AÇÃO": st.column_config.TextColumn(width="large"),
-                            "PRAZO": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                            "HORAS PARADAS": st.column_config.NumberColumn(format="%.1f"),
-                        },
-                    )
+                atrasadas_vinc = acoes_vinc[acoes_vinc["STATUS"] == "ATRASADO"].sort_values("Horas", ascending=False)
+                qtd_abertas_vinc = int(acoes_vinc["STATUS"].isin(STATUS_ABERTOS).sum())
+                qtd_atrasadas_vinc = len(atrasadas_vinc)
 
-                st.markdown("**Falhas que se repetem e ainda têm ações em aberto**")
+                ids_paradas_risco = vinculos[vinculos["IDX_ACAO"].isin(atrasadas_vinc.index)]["PARADA_ID"].unique()
+                horas_risco = float(horas_parada.reindex(ids_paradas_risco).sum())
+                pct_risco = horas_risco / horas_cobertas * 100 if horas_cobertas > 0 else 0
+
                 tab_falha = tabela if campo == "FALHA" else agrupar_por("FALHA", paradas_tab, vinculos, acoes_ref)
                 reincidentes = tab_falha[(tab_falha["Paradas"] >= 2) & (tab_falha["Em_Aberto"] > 0)]
-                if reincidentes.empty:
-                    st.caption("Nenhuma falha com 2 ou mais paradas e ações em aberto.")
+                compartilhadas = acoes_vinc[acoes_vinc["Paradas"] > 1].sort_values(
+                    ["Paradas", "Horas"], ascending=False
+                )
+
+                # 1) A mensagem principal, em uma frase
+                if qtd_atrasadas_vinc > 0:
+                    st.markdown(
+                        f"#### 📌 {horas_risco:,.0f} h de parada ({pct_risco:.0f}%) dependem de ações atrasadas"
+                        .replace(",", ".")
+                    )
+                elif qtd_abertas_vinc > 0:
+                    st.markdown("#### 📌 Nenhuma ação atrasada: as ações em andamento estão dentro do prazo")
                 else:
-                    st.dataframe(
-                        reincidentes[["FALHA", "Paradas", "Horas", "Em_Aberto", "Atrasadas", "Acoes"]].rename(columns={
-                            "FALHA": "Falha", "Horas": "Horas paradas", "Em_Aberto": "Em aberto", "Acoes": "Ações",
-                        }),
-                        hide_index=True,
-                        height=300,
-                        column_config={"Falha": st.column_config.TextColumn(width="large")},
+                    st.markdown("#### 📌 Todas as ações vinculadas às paradas estão concluídas")
+                st.caption(
+                    f"{len(acoes_vinc)} ações acompanham {len(ids_paradas_cobertas)} paradas "
+                    f"({horas_cobertas:,.0f} h)".replace(",", ".")
+                    + f" · {qtd_abertas_vinc} em aberto · {len(compartilhadas)} resolvem mais de uma parada."
+                )
+
+                # 2) Cards
+                g1, g2, g3, g4 = st.columns(4)
+                g1.metric("Horas de parada acompanhadas", f"{horas_cobertas:,.0f} h".replace(",", "."))
+                g2.metric("Ações em aberto", qtd_abertas_vinc)
+                g3.metric(
+                    "Ações atrasadas",
+                    qtd_atrasadas_vinc,
+                    delta=f"{qtd_atrasadas_vinc / qtd_abertas_vinc * 100:.0f}% das abertas" if qtd_abertas_vinc else None,
+                    delta_color="inverse",
+                )
+                g4.metric(
+                    "Horas em risco",
+                    f"{horas_risco:,.0f} h".replace(",", "."),
+                    help="Horas das paradas que dependem de pelo menos uma ação atrasada.",
+                )
+
+                # 3) Gráfico: onde estão as horas e como está a resposta
+                sem_info = (SEM_LOCALIZACAO, SEM_EQUIPAMENTO)
+                topo = tabela[(tabela["Acoes"] > 0) & (~tabela[campo].isin(sem_info))].head(10).copy()
+                qtd_sem_info = int(
+                    tabela[(tabela["Acoes"] > 0) & (tabela[campo].isin(sem_info))]["Paradas"].sum()
+                )
+                if topo.empty:
+                    st.caption(f"Nenhum(a) {visao.lower()} informado(a) nas paradas com ação vinculada.")
+                else:
+                    def situacao_acoes(linha):
+                        if linha["Atrasadas"] > 0:
+                            return "Tem ação atrasada"
+                        if linha["Em_Aberto"] > 0:
+                            return "Ações em andamento"
+                        return "Todas concluídas"
+
+                    topo["Situação"] = topo.apply(situacao_acoes, axis=1)
+                    topo["Rótulo"] = topo[campo].map(lambda t: truncar_texto(t, 55))
+                    ordem_y = topo["Rótulo"].tolist()
+
+                    lider = topo.iloc[0]
+                    st.markdown(
+                        f"**{truncar_texto(lider[campo], 90)}** é o(a) {visao.lower()} com mais horas paradas "
+                        f"entre os que têm ação vinculada ({lider['Horas']:.0f} h)."
                     )
 
-                st.markdown("**Ações que resolvem mais de uma parada**")
-                compartilhadas = acoes_vinc[acoes_vinc["Paradas"] > 1].sort_values("Paradas", ascending=False).head(15)
-                if compartilhadas.empty:
-                    st.caption("Nenhuma ação vinculada a mais de uma parada.")
-                else:
-                    st.dataframe(
-                        compartilhadas[["ID", "AÇÃO", "STATUS", "EXECUTANTE_N", "Paradas", "Horas"]].rename(
-                            columns={"EXECUTANTE_N": "EXECUTANTE", "Horas": "HORAS PARADAS"}
-                        ),
-                        hide_index=True,
-                        column_config={"AÇÃO": st.column_config.TextColumn(width="large")},
-                    )
-
-                topo = tabela[tabela["Acoes"] > 0].head(10)
-                if not topo.empty:
                     fig = px.bar(
                         topo,
-                        y=campo,
+                        y="Rótulo",
                         x="Horas",
                         orientation="h",
-                        text="Horas",
-                        title=f"Top 10 por {visao.lower()}: horas paradas (com ações vinculadas)",
-                        labels={campo: visao, "Horas": "Horas paradas"},
+                        color="Situação",
+                        color_discrete_map={
+                            "Tem ação atrasada": CORES_STATUS["ATRASADO"],
+                            "Ações em andamento": CORES_STATUS["NO PRAZO"],
+                            "Todas concluídas": CORES_STATUS["CONCLUÍDO"],
+                        },
+                        category_orders={
+                            "Rótulo": ordem_y,
+                            "Situação": ["Tem ação atrasada", "Ações em andamento", "Todas concluídas"],
+                        },
+                        hover_name=campo,
+                        hover_data={"Rótulo": False, "Paradas": True, "Acoes": True, "Atrasadas": True},
+                        title=f"Top 10 por {visao.lower()}: horas paradas e situação das ações",
+                        labels={"Horas": "Horas paradas", "Rótulo": visao, "Acoes": "Ações"},
                     )
-                    fig.update_yaxes(autorange="reversed")
-                    fig.update_traces(textposition="outside", marker_color="#3B82F6")
+                    fig.update_yaxes(autorange="reversed", title=None)
+                    fig.update_xaxes(title="Horas paradas")
+                    fig.update_traces(texttemplate="%{x:.0f} h", textposition="outside", cliponaxis=False)
+                    fig.update_layout(
+                        legend_title_text="",
+                        legend=dict(orientation="h", y=-0.2),
+                        height=max(380, 42 * len(topo) + 160),
+                    )
                     st.plotly_chart(fig, use_container_width=True)
+                    if qtd_sem_info:
+                        st.caption(
+                            f"{qtd_sem_info} parada(s) sem {visao.lower()} informado(a) ficam fora do gráfico."
+                        )
+
+                # 4) O que fazer: três destaques
+                st.markdown("#### 🎯 Onde agir primeiro")
+                d1, d2, d3 = st.columns(3)
+
+                with d1:
+                    with st.container(border=True):
+                        st.markdown("**🔴 Ação atrasada de maior impacto**")
+                        if atrasadas_vinc.empty:
+                            st.caption("Nenhuma ação atrasada vinculada.")
+                        else:
+                            a = atrasadas_vinc.iloc[0]
+                            st.write(truncar_texto(a["AÇÃO"], 140))
+                            dias = f"{int(a['DIAS_EM_ATRASO'])} dias de atraso · " if pd.notna(a["DIAS_EM_ATRASO"]) else ""
+                            st.caption(
+                                f"{a['EXECUTANTE_N']} · {dias}resolve {int(a['Paradas'])} parada(s), {a['Horas']:.0f} h"
+                            )
+
+                with d2:
+                    with st.container(border=True):
+                        st.markdown("**🔁 Falha que se repete e segue aberta**")
+                        if reincidentes.empty:
+                            st.caption("Nenhuma falha com 2 ou mais paradas e ações em aberto.")
+                        else:
+                            f = reincidentes.iloc[0]
+                            st.write(truncar_texto(f["FALHA"], 140))
+                            st.caption(
+                                f"{int(f['Paradas'])} paradas · {f['Horas']:.0f} h · "
+                                f"{int(f['Em_Aberto'])} ação(ões) em aberto ({int(f['Atrasadas'])} atrasada(s))"
+                            )
+
+                with d3:
+                    with st.container(border=True):
+                        st.markdown("**🔗 Ação que resolve mais paradas**")
+                        if compartilhadas.empty:
+                            st.caption("Nenhuma ação vinculada a mais de uma parada.")
+                        else:
+                            c = compartilhadas.iloc[0]
+                            st.write(truncar_texto(c["AÇÃO"], 140))
+                            st.caption(
+                                f"{c['STATUS'].capitalize()} · resolve {int(c['Paradas'])} paradas ({c['Horas']:.0f} h)"
+                            )
+
+                # 5) Detalhes, escondidos
+                with st.expander("Ver detalhes: ações atrasadas de maior impacto"):
+                    if atrasadas_vinc.empty:
+                        st.caption("Nenhuma ação atrasada vinculada.")
+                    else:
+                        st.dataframe(
+                            atrasadas_vinc.head(15)[
+                                ["ID", "AÇÃO", "EXECUTANTE_N", "DATA_PRAZO", "DIAS_EM_ATRASO", "Paradas", "Horas"]
+                            ].rename(columns={
+                                "EXECUTANTE_N": "EXECUTANTE",
+                                "DATA_PRAZO": "PRAZO",
+                                "DIAS_EM_ATRASO": "DIAS EM ATRASO",
+                                "Horas": "HORAS PARADAS",
+                            }),
+                            hide_index=True,
+                            column_config={
+                                "AÇÃO": st.column_config.TextColumn(width="large"),
+                                "PRAZO": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                "HORAS PARADAS": st.column_config.NumberColumn(format="%.1f"),
+                            },
+                        )
+
+                with st.expander("Ver detalhes: falhas que se repetem e ainda têm ações em aberto"):
+                    if reincidentes.empty:
+                        st.caption("Nenhuma falha com 2 ou mais paradas e ações em aberto.")
+                    else:
+                        st.dataframe(
+                            reincidentes[["FALHA", "Paradas", "Horas", "Em_Aberto", "Atrasadas", "Acoes"]].rename(columns={
+                                "FALHA": "Falha", "Horas": "Horas paradas", "Em_Aberto": "Em aberto", "Acoes": "Ações",
+                            }),
+                            hide_index=True,
+                            height=300,
+                            column_config={"Falha": st.column_config.TextColumn(width="large")},
+                        )
+
+                with st.expander("Ver detalhes: ações que resolvem mais de uma parada"):
+                    if compartilhadas.empty:
+                        st.caption("Nenhuma ação vinculada a mais de uma parada.")
+                    else:
+                        st.dataframe(
+                            compartilhadas.head(15)[["ID", "AÇÃO", "STATUS", "EXECUTANTE_N", "Paradas", "Horas"]].rename(
+                                columns={"EXECUTANTE_N": "EXECUTANTE", "Horas": "HORAS PARADAS"}
+                            ),
+                            hide_index=True,
+                            column_config={"AÇÃO": st.column_config.TextColumn(width="large")},
+                        )
 
             # ---------------- Qualidade dos dados ----------------
             with st.expander("Qualidade dos dados (conferência dos IDs)"):
