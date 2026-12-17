@@ -53,7 +53,7 @@ SEM_LOCALIZACAO = "(Sem localização)"
 SEM_EQUIPAMENTO = "(Sem equipamento)"
 
 ICONE_STATUS = {
-    "CONCLUÍDO": "🟢",
+    "CONCLUÍDO": "✅",
     "NO PRAZO": "🔵",
     "ATRASADO": "🔴",
     "CANCELADA": "⚪",
@@ -336,9 +336,8 @@ def formatar_data(valor):
 def mostrar_acao(acao, ids_paradas):
     """Expander com os dados de uma ação."""
     icone = ICONE_STATUS.get(acao["STATUS"], "⚫")
-    titulo = " ".join(str(acao["AÇÃO"]).split())
-    if len(titulo) > 110:
-        titulo = titulo[:107] + "..."
+    titulo = truncar_texto(acao["AÇÃO"], 110)
+    titulo = re.sub(r"([\\`*_{}\[\]()#+!~|<>:$])", r"\\\1", titulo)   # evita que o texto vire markdown
     with st.expander(f"{icone} {acao['STATUS']} — {titulo}"):
         st.markdown(f"**Ação:** {acao['AÇÃO']}")
         d1, d2, d3, d4 = st.columns(4)
