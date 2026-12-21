@@ -33,6 +33,12 @@ CORES_STATUS = {
 SEM_EXECUTANTE = "(Sem executante)"
 SEM_ORIGEM = "(Sem origem)"
 SEM_FLUXO = "(Sem fluxo)"
+SEM_RASTREIO = "(Sem rastreio)"
+
+# Ordem das etapas da coluna RASTREIO no gráfico, do início à conclusão.
+# Preencha com os nomes exatos, ex.: ["Aberta", "Em análise", "Em execução", "Concluída"].
+# Vazia (ou com etapas faltando): as demais aparecem da mais frequente para a menos frequente.
+ORDEM_RASTREIO = []
 
 # Meta de ações concluídas dentro do prazo (%)
 meta_no_prazo = 80
@@ -116,6 +122,10 @@ def carregar_dados():
     # Fluxo (OS, Não se aplica, Gestão de Mudanças) padronizado
     fluxo = df["FLUXO"] if "FLUXO" in df.columns else pd.Series("", index=df.index)
     df["FLUXO_N"] = normalizar_categoria(fluxo, SEM_FLUXO)
+
+    # Rastreio (etapa da ação, do início à conclusão) padronizado
+    rastreio = df["RASTREIO"] if "RASTREIO" in df.columns else pd.Series("", index=df.index)
+    df["RASTREIO_N"] = normalizar_categoria(rastreio, SEM_RASTREIO)
 
     # Campos calculados
     hoje = pd.Timestamp.today().normalize()
@@ -541,6 +551,7 @@ l8c1 = tab_geral.container()
 l9c1 = tab_geral.container()
 l10c1 = tab_geral.container()
 l_fluxo = tab_geral.container()
+l_rastreio = tab_geral.container()
 
 
 # __________________ Visualização das Informações ______________
@@ -859,6 +870,32 @@ with l_fluxo:
         y="Quantidade",
         text="Quantidade",
         title="Ações por Fluxo",
+    )
+    fig.update_traces(textposition="outside", marker_color="#3B82F6")
+    fig.update_layout(showlegend=False)
+
+    st.plotly_chart(fig, use_container_width=True)
+
+
+# Gráfico 9 - Ações por etapa do Rastreio
+with l_rastreio:
+    rastreio_count = (
+        acoes_filtradas["RASTREIO_N"]
+        .value_counts()
+        .reset_index()
+    )
+    rastreio_count.columns = ["Rastreio", "Quantidade"]
+
+    ordem_rastreio = [r for r in ORDEM_RASTREIO if r in rastreio_count["Rastreio"].values]
+    ordem_rastreio += [r for r in rastreio_count["Rastreio"] if r not in ordem_rastreio]
+
+    fig = px.bar(
+        rastreio_count,
+        x="Rastreio",
+        y="Quantidade",
+        text="Quantidade",
+        category_orders={"Rastreio": ordem_rastreio},
+        title="Ações por Rastreio",
     )
     fig.update_traces(textposition="outside", marker_color="#3B82F6")
     fig.update_layout(showlegend=False)
