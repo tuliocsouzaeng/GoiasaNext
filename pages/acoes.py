@@ -65,6 +65,14 @@ ICONE_STATUS = {
     "CANCELADA": "⚪",
 }
 
+# Ordem e nome dos blocos na lista de ações vinculadas (o que exige ação vem primeiro)
+GRUPOS_STATUS = [
+    ("ATRASADO", "Atrasadas"),
+    ("NO PRAZO", "No prazo"),
+    ("CONCLUÍDO", "Concluídas"),
+    ("CANCELADA", "Canceladas"),
+]
+
 
 # _________________________ Importação dos Dados ______________________________
 
@@ -350,11 +358,12 @@ def mostrar_acao(acao, ids_paradas):
     titulo = re.sub(r"([\\`*_{}\[\]()#+!~|<>:$])", r"\\\1", titulo)   # evita que o texto vire markdown
     with st.expander(f"{icone} {acao['STATUS']} — {titulo}"):
         st.markdown(f"**Ação:** {acao['AÇÃO']}")
-        d1, d2, d3, d4 = st.columns(4)
+        d1, d2, d3, d4, d5 = st.columns(5)
         d1.write(f"**Executante**\n\n{acao['EXECUTANTE_N']}")
-        d2.write(f"**Abertura**\n\n{formatar_data(acao['DATA_ABERTURA'])}")
-        d3.write(f"**Prazo**\n\n{formatar_data(acao['DATA_PRAZO'])}")
-        d4.write(f"**Fechamento**\n\n{formatar_data(acao['DATA_FECHAMENTO'])}")
+        d2.write(f"**Fluxo**\n\n{acao.get('FLUXO_N', '—')}")
+        d3.write(f"**Abertura**\n\n{formatar_data(acao['DATA_ABERTURA'])}")
+        d4.write(f"**Prazo**\n\n{formatar_data(acao['DATA_PRAZO'])}")
+        d5.write(f"**Fechamento**\n\n{formatar_data(acao['DATA_FECHAMENTO'])}")
         if pd.notna(acao["DIAS_EM_ATRASO"]):
             st.warning(f"Em atraso há {int(acao['DIAS_EM_ATRASO'])} dias.")
         andamento = str(acao.get("ANDAMENTO", "")).strip()
@@ -1026,8 +1035,19 @@ with tab_paradas:
                             with aba_acoes:
                                 if acoes_g.empty:
                                     st.info("Nenhuma ação vinculada às paradas deste item.")
-                                for idx, acao in acoes_g.iterrows():
-                                    mostrar_acao(acao, paradas_por_acao.get(idx, []))
+
+                                # Blocos por status; status fora da lista conhecida vão para o fim
+                                conhecidos = [s for s, _ in GRUPOS_STATUS]
+                                outros = [(s, s.capitalize()) for s in acoes_g["STATUS"].unique() if s not in conhecidos]
+                                for status, rotulo in GRUPOS_STATUS + outros:
+                                    grupo = acoes_g[acoes_g["STATUS"] == status]
+                                    if grupo.empty:
+                                        continue
+                                    if status == STATUS_CONCLUIDO:
+                                        grupo = grupo.sort_values("DATA_FECHAMENTO", ascending=False)
+                                    st.markdown(f"##### {ICONE_STATUS.get(status, '⚫')} {rotulo} ({len(grupo)})")
+                                    for idx, acao in grupo.iterrows():
+                                        mostrar_acao(acao, paradas_por_acao.get(idx, []))
 
                             with aba_paradas:
                                 acoes_por_parada = vinculos.groupby("PARADA_ID")["IDX_ACAO"].nunique()
