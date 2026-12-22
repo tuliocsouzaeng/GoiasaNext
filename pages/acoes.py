@@ -65,13 +65,8 @@ ICONE_STATUS = {
     "CANCELADA": "⚪",
 }
 
-# Ordem e nome dos blocos na lista de ações vinculadas (o que exige ação vem primeiro)
-GRUPOS_STATUS = [
-    ("ATRASADO", "Atrasadas"),
-    ("NO PRAZO", "No prazo"),
-    ("CONCLUÍDO", "Concluídas"),
-    ("CANCELADA", "Canceladas"),
-]
+# Ordem das ações na lista de ações vinculadas (o que exige ação vem primeiro)
+ORDEM_STATUS = ["ATRASADO", "NO PRAZO", "CONCLUÍDO", "CANCELADA"]
 
 
 # _________________________ Importação dos Dados ______________________________
@@ -1036,18 +1031,22 @@ with tab_paradas:
                                 if acoes_g.empty:
                                     st.info("Nenhuma ação vinculada às paradas deste item.")
 
-                                # Blocos por status; status fora da lista conhecida vão para o fim
-                                conhecidos = [s for s, _ in GRUPOS_STATUS]
-                                outros = [(s, s.capitalize()) for s in acoes_g["STATUS"].unique() if s not in conhecidos]
-                                for status, rotulo in GRUPOS_STATUS + outros:
+                                # Ordem por status (sem títulos); status fora da lista vão para o fim
+                                ordem_status = ORDEM_STATUS + [
+                                    s for s in acoes_g["STATUS"].unique() if s not in ORDEM_STATUS
+                                ]
+                                grupos = []
+                                for status in ordem_status:
                                     grupo = acoes_g[acoes_g["STATUS"] == status]
                                     if grupo.empty:
                                         continue
                                     if status == STATUS_CONCLUIDO:
                                         grupo = grupo.sort_values("DATA_FECHAMENTO", ascending=False)
-                                    st.markdown(f"##### {ICONE_STATUS.get(status, '⚫')} {rotulo} ({len(grupo)})")
-                                    for idx, acao in grupo.iterrows():
-                                        mostrar_acao(acao, paradas_por_acao.get(idx, []))
+                                    grupos.append(grupo)
+                                acoes_ordenadas = pd.concat(grupos) if grupos else acoes_g
+
+                                for idx, acao in acoes_ordenadas.iterrows():
+                                    mostrar_acao(acao, paradas_por_acao.get(idx, []))
 
                             with aba_paradas:
                                 acoes_por_parada = vinculos.groupby("PARADA_ID")["IDX_ACAO"].nunique()
