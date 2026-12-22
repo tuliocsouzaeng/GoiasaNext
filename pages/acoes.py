@@ -96,6 +96,16 @@ def normalizar_categoria(serie, rotulo_vazio):
     return chave.map(grafia_mais_comum).fillna(rotulo_vazio)
 
 
+def id_texto(valor):
+    """ID da ação como texto sem casas decimais (1.0 -> '1'); vazio vira ''."""
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return ""
+    try:
+        return f"{float(valor):.0f}"
+    except (TypeError, ValueError):
+        return str(valor).strip()
+
+
 @st.cache_data(ttl=300)
 def carregar_dados():
     gc = get_gspread_client()
@@ -113,6 +123,9 @@ def carregar_dados():
 
     # Status
     df["STATUS"] = df["STATUS"].astype(str).str.strip().str.upper()
+
+    # ID da ação em texto (usado no filtro)
+    df["ID_TXT"] = df["ID"].map(id_texto) if "ID" in df.columns else ""
 
     # Origem e Executante padronizados
     df["ORIGEM_N"] = normalizar_categoria(df["ORIGEM"], SEM_ORIGEM)
@@ -438,6 +451,15 @@ with st.expander("Abrir Filtros"):
         "Selecione o Fluxo",
         sorted(acoes["FLUXO_N"].unique().tolist()),
     )
+    ids_disponiveis = sorted(
+        {i for i in acoes["ID_TXT"].unique() if i},
+        key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x),
+    )
+    id_selecionado = st.multiselect(
+        "Selecione o ID da Ação",
+        ids_disponiveis,
+        help="Digite para buscar. Aceita mais de um ID.",
+    )
     intervalo_abertura = seletor_periodo(
         "Data de Abertura", "abertura", abertura_min, abertura_max
     )
@@ -463,6 +485,9 @@ if status_selecionado:
 
 if fluxo_selecionado:
     acoes_filtradas = acoes_filtradas[acoes_filtradas["FLUXO_N"].isin(fluxo_selecionado)]
+
+if id_selecionado:
+    acoes_filtradas = acoes_filtradas[acoes_filtradas["ID_TXT"].isin(id_selecionado)]
 
 # Abertura
 if intervalo_abertura is not None:
