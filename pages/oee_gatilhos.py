@@ -1,0 +1,286 @@
+"""Gatilhos de análise de falha a partir das variáveis do GPI."""
+import json
+import os
+import re
+
+import gspread
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+# _________________________ Checa se login foi feito ______________________________
+if not st.session_state.get("authenticated", False):
+    st.warning("Você precisa fazer login para acessar esta página.")
+    st.switch_page("index.py")
+
+
+# _________________________ Importação dos Dados ______________________________
+# "Dados" (exportação do GPI, 1ª aba) e "Cadastros_OEE" (abas Variavel, Limite, Regra)
+@st.cache_resource
+def get_gspread_client():
+    creds = os.getenv("GOOGLE_REDE_CREDS")
+    info = json.loads(creds) if isinstance(creds, str) else creds
+    return gspread.service_account_from_dict(info)
+
+
+@st.cache_data(ttl=300)
+def carregar_aba(planilha, aba=None):
+    arq = get_gspread_client().open(planilha)
+    ws = arq.worksheet(aba) if aba else arq.sheet1
+    v = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    return pd.DataFrame(v[1:], columns=v[0])
+
+
+def _para_float(serie):
+    """Aceita 0,42 / 0.42 / 1.234,5 e números já numéricos."""
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie.astype(float)
+    s = serie.astype(str).str.strip()
+    virg = s.str.contains(",", regex=False)
+    s = s.where(~virg, s.str.replace(".", "", regex=False).str.replace(",", ".", regex=False))
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _parse_data(serie):
+    """Número de série do Sheets, AAAA-MM-DD ou DD/MM/AA(AA)."""
+    def conv(x):
+        if isinstance(x, (int, float)):
+            return pd.to_datetime(x, unit="D", origin="1899-12-30", errors="coerce")
+        x = str(x).strip()
+        if re.match(r"\d{4}-", x):
+            return pd.to_datetime(x, errors="coerce")
+        fmt_ = "%d/%m/%y" if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2}", x) else "%d/%m/%Y"
+        return pd.to_datetime(x, format=fmt_, errors="coerce")
+    return pd.to_datetime(serie.map({x: conv(x) for x in serie.unique()})).dt.normalize()
+
+
+def fmt(valor, casas=1):
+    if valor is None or pd.isna(valor):
+        return "-"
+    return f"{valor:,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def mostrar(fig, altura=380):
+    fig.update_layout(separators=",.", height=altura, margin=dict(t=20, b=10, l=10, r=10), title=None,
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0))
+    try:
+        st.plotly_chart(fig, width="stretch")
+    except TypeError:
+        st.plotly_chart(fig, use_container_width=True)
+
+
+# _________________________ Motor de regras ______________________________
+def para_longo(dados: pd.DataFrame) -> pd.DataFrame:
+    col_data, col_bat = dados.columns[:2]
+    partes = []
+    for col in dados.columns[2:]:
+        m = re.search(r"(?:^|\n)\s*(\d+)\s+-\s", col)  # código do GPI
+        if not m:
+            continue
+        partes.append(pd.DataFrame({
+            "data": dados[col_data], "batelada": _para_float(dados[col_bat]),
+            "id_gpi": int(m.group(1)), "valor": _para_float(dados[col])}))
+    longo = pd.concat(partes).dropna(subset=["valor"])
+    longo["data"] = _parse_data(longo["data"])
+    return longo.dropna(subset=["data"]).sort_values(["id_gpi", "data", "batelada"])
+
+
+def aplicar_limites(df: pd.DataFrame, lim: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["minimo"] = df["maximo"] = float("nan")
+    for r in lim.itertuples():
+        m = (df.id_gpi == r.id_gpi) & (df.data >= r.vigencia_inicio)
+        if pd.notna(r.vigencia_fim):
+            m &= df.data <= r.vigencia_fim
+        df.loc[m, ["minimo", "maximo"]] = r.minimo, r.maximo
+    return df
+
+
+def fora(valor, df):
+    return (valor < df.minimo) | (valor > df.maximo)
+
+
+def resumo_diario(leit: pd.DataFrame, lim: pd.DataFrame) -> pd.DataFrame:
+    d = (leit.groupby(["id_gpi", "data"])["valor"]
+         .agg(n="count", mediana="median", media="mean", desvio="std",
+              minimo_lido="min", maximo_lido="max")
+         .reset_index())
+    return aplicar_limites(d, lim)
+
+
+def eventos(serie: pd.DataFrame, n: int, por_dia: bool) -> list[dict]:
+    """Sequências de n ou mais pontos fora. Dia sem dado quebra a sequência."""
+    achados, atual = [], []
+    anterior = None
+    for r in serie.itertuples():
+        salto = anterior is not None and (r.data - anterior).days > 1
+        if salto or not r.fora:
+            if len(atual) >= n:
+                achados.append(atual)
+            atual = []
+        if r.fora:
+            atual.append(r)
+        anterior = r.data
+    if len(atual) >= n:
+        achados.append(atual)
+    ultimo = serie.data.max()
+    return [{"inicio": e[0].data, "fim": e[-1].data,
+             "disparo": e[n - 1].data,
+             "duracao": len(e), "unidade_duracao": "dias" if por_dia else "leituras",
+             "situacao": "Aberto" if e[-1].data == ultimo else "Encerrado"}
+            for e in achados]
+
+
+def calcular_eventos(leit, diario, lim, regras, var) -> pd.DataFrame:
+    linhas = []
+    for r in regras.itertuples():
+        if r.agregacao == "leitura":
+            s = aplicar_limites(leit[leit.id_gpi == r.id_gpi], lim)
+            s["fora"] = fora(s.valor, s)
+        else:
+            s = diario[diario.id_gpi == r.id_gpi].copy()
+            s["fora"] = fora(s[r.agregacao], s)
+        if s.empty:
+            continue
+        for e in eventos(s, int(r.n_consecutivos), r.agregacao != "leitura"):
+            linhas.append({"id_gpi": r.id_gpi, "nivel": r.nivel,
+                           "regra": r.agregacao, **e})
+    ev = pd.DataFrame(linhas)
+    if ev.empty:
+        return ev
+    return ev.merge(var[["id_gpi", "nome"]], on="id_gpi").sort_values(
+        "disparo", ascending=False)
+
+
+# _________________________ Dados ______________________________
+dados = carregar_aba("Dados")
+var = carregar_aba("Cadastros_OEE", "Variavel").copy()
+lim = carregar_aba("Cadastros_OEE", "Limite").copy()
+regras = carregar_aba("Cadastros_OEE", "Regra").copy()
+
+var["id_gpi"] = _para_float(var["id_gpi"])
+for c in ["id_gpi", "minimo", "maximo"]:
+    lim[c] = _para_float(lim[c])
+for c in ["vigencia_inicio", "vigencia_fim"]:
+    lim[c] = _parse_data(lim[c])
+for c in ["id_gpi", "n_consecutivos"]:
+    regras[c] = _para_float(regras[c])
+regras = regras[regras["ativo"].astype(str).str.strip().str.lower() == "sim"]
+
+leit = para_longo(dados)
+leit = leit[leit.id_gpi.isin(var.id_gpi)]
+negativos = leit[leit.valor < 0]
+leit = leit[leit.valor >= 0]
+
+# _________________________ Cabeçalho e filtros ______________________________
+st.markdown("""
+<style>
+[data-testid="stMetricValue"] { font-size: 2.2rem; font-weight: 700; }
+.contexto { opacity: 0.65; font-size: 0.9rem; margin-bottom: 0.6rem; }
+</style>
+""", unsafe_allow_html=True)
+st.title("Gatilhos de Análise de Falha")
+contexto_ph = st.empty()
+
+if leit.empty:
+    st.info("Nenhuma variável do cadastro foi encontrada nos dados.")
+    st.stop()
+
+data_min, data_max = leit.data.min().date(), leit.data.max().date()
+with st.expander("Filtros"):
+    safras = st.multiselect("Safra", sorted({f"Safra {d.year % 100:02d}" for d in leit.data}))
+    produto = st.selectbox("Produto (limites)", ["Convencional", "Orgânico"])
+    periodo = st.date_input("Período", value=(data_min, data_max), min_value=data_min,
+                            max_value=data_max, format="DD/MM/YYYY")
+p0, p1 = map(pd.Timestamp, periodo if len(periodo) == 2 else (data_min, data_max))
+contexto_ph.markdown(
+    f'<div class="contexto">{", ".join(safras) or "todas as safras"} · {produto.lower()} · '
+    f'{p0:%d/%m/%Y} a {p1:%d/%m/%Y}</div>', unsafe_allow_html=True)
+
+lim = lim[lim["produto"].isin(["ambos", produto.lower()])]
+# os eventos são calculados sobre a base completa e só depois filtrados
+diario = resumo_diario(leit, lim)
+ev = calcular_eventos(leit, diario, lim, regras, var)
+
+
+def recortar(t, col):
+    t = t[t[col].between(p0, p1)]
+    if safras:
+        t = t[t[col].map(lambda d: f"Safra {d.year % 100:02d}").isin(safras)]
+    return t
+
+
+if not ev.empty:
+    ev = recortar(ev, "disparo")
+
+# _________________________ Cards ______________________________
+h1, h2, h3 = st.columns(3)
+with h1:
+    with st.container(border=True):
+        st.metric("Eventos disparados", len(ev))
+        with st.popover("ⓘ"):
+            st.write("""
+            Um evento é uma sequência fora do limite, conforme a aba **Regra**:
+
+            - **mediana**: mediana diária fora por N dias seguidos;
+            - **leitura**: N leituras seguidas fora.
+
+            O evento é datado pelo dia em que a regra disparou.
+            """)
+with h2:
+    with st.container(border=True):
+        st.metric("Abertos no último dado", 0 if ev.empty else int((ev.situacao == "Aberto").sum()))
+with h3:
+    with st.container(border=True):
+        st.metric("Variáveis com evento", 0 if ev.empty else ev.id_gpi.nunique())
+
+# _________________________ Aprofundar ______________________________
+aba_e, aba_v, aba_t = st.tabs(["Eventos", "Variável", "Detalhes técnicos"])
+
+with aba_e:
+    if ev.empty:
+        st.info("Nenhum evento para os filtros selecionados.")
+    else:
+        cont = ev.nome.value_counts().sort_values()
+        fig = px.bar(x=cont.values, y=cont.index, orientation="h", text=cont.values,
+                     labels={"x": "Eventos", "y": ""})
+        mostrar(fig)
+        with st.expander("Lista de eventos"):
+            st.dataframe(
+                ev[["disparo", "nome", "nivel", "regra", "inicio", "fim",
+                    "duracao", "unidade_duracao", "situacao"]],
+                hide_index=True,
+                column_config={c: st.column_config.DateColumn(format="DD/MM/YYYY")
+                               for c in ["disparo", "inicio", "fim"]})
+
+with aba_v:
+    nomes = var[var.id_gpi.isin(leit.id_gpi)].set_index("id_gpi").nome.to_dict()
+    gpi = st.selectbox("Variável", list(nomes), format_func=nomes.get)
+    s = recortar(diario[diario.id_gpi == gpi], "data")
+    x = recortar(leit[leit.id_gpi == gpi], "data").valor
+    for col, rotulo, valor in zip(st.columns(4), ["Mediana", "Média", "Desvio padrão", "Leituras"],
+                                  [x.median(), x.mean(), x.std(), len(x)]):
+        col.metric(rotulo, fmt(valor, 0 if rotulo == "Leituras" else 3))
+    if s.empty:
+        st.info("Sem dados para os filtros selecionados.")
+    else:
+        s = s.set_index("data").asfreq("D").reset_index()
+        fig = go.Figure()
+        for col, nome, linha in [("mediana", "Mediana", {}), ("media", "Média", dict(dash="dot")),
+                                 ("minimo", "Limite mínimo", dict(dash="dash", color="#EF553B")),
+                                 ("maximo", "Limite máximo", dict(dash="dash", color="#EF553B"))]:
+            if s[col].notna().any():
+                fig.add_scatter(x=s.data, y=s[col], name=nome, line=linha)
+        mostrar(fig)
+        st.markdown("##### Desvio padrão diário")
+        mostrar(px.line(s, x="data", y="desvio", labels={"data": "", "desvio": ""}), 260)
+
+with aba_t:
+    sem_dados = var[~var.id_gpi.isin(leit.id_gpi)].nome.tolist()
+    if sem_dados:
+        st.info("Sem dados na exportação: " + ", ".join(sem_dados))
+    st.markdown(f"##### Valores negativos descartados ({len(negativos)})")
+    st.dataframe(negativos, hide_index=True)
+    st.markdown("##### Resumo diário")
+    st.dataframe(recortar(diario, "data"), hide_index=True)
