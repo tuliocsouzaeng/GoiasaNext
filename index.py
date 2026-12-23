@@ -19,6 +19,7 @@ pages = {
         st.Page("pages/mtbf.py", title="MTBF"),
         st.Page("pages/oee.py", title="OEE"),
         st.Page("pages/acoes.py", title="Ações"),
+        st.Page("pages/oee_gatilhos.py", title="Gatilhos para RCA"),
     ],
     "Estáticos": [
         st.Page("pages/tanques.py", title="Tanques"),
