@@ -168,6 +168,8 @@ for c in ["vigencia_inicio", "vigencia_fim"]:
 for c in ["id_gpi", "n_consecutivos"]:
     regras[c] = _para_float(regras[c])
 regras = regras[regras["ativo"].astype(str).str.strip().str.lower() == "sim"]
+unidades = {g: str(u).strip() for g, u in zip(var.id_gpi, var.unidade)
+            if pd.notna(u) and str(u).strip()}
 
 leit = para_longo(dados)
 leit = leit[leit.id_gpi.isin(var.id_gpi)]
@@ -232,9 +234,22 @@ with h1:
 with h2:
     with st.container(border=True):
         st.metric("Abertos no último dado", 0 if ev.empty else int((ev.situacao == "Aberto").sum()))
+        with st.popover("ⓘ"):
+            st.write("""
+            Eventos cuja sequência fora do limite continua no **último dia com dado** da variável.
+
+            Só entram os eventos que dispararam dentro do período e da safra filtrados.
+            "Aberto" não indica se a análise foi feita.
+            """)
 with h3:
     with st.container(border=True):
         st.metric("Variáveis com evento", 0 if ev.empty else ev.id_gpi.nunique())
+        with st.popover("ⓘ"):
+            st.write("""
+            Quantidade de variáveis diferentes com **pelo menos um evento** no período e na safra filtrados.
+
+            Uma variável com vários eventos conta uma vez só.
+            """)
 
 # _________________________ Aprofundar ______________________________
 aba_e, aba_v, aba_t = st.tabs(["Eventos", "Variável", "Detalhes técnicos"])
@@ -243,10 +258,13 @@ with aba_e:
     if ev.empty:
         st.info("Nenhum evento para os filtros selecionados.")
     else:
+        st.markdown("##### Eventos por variável")
         cont = ev.nome.value_counts().sort_values()
         fig = px.bar(x=cont.values, y=cont.index, orientation="h", text=cont.values,
                      labels={"x": "Eventos", "y": ""})
-        mostrar(fig)
+        fig.update_traces(textposition="outside", textfont_size=14, cliponaxis=False)
+        fig.update_yaxes(tickfont_size=13, dtick=1, automargin=True)
+        mostrar(fig, max(450, 120 + 36 * len(cont)))  # cresce com o nº de variáveis
         with st.expander("Lista de eventos"):
             st.dataframe(
                 ev[["disparo", "nome", "nivel", "regra", "inicio", "fim",
@@ -276,12 +294,16 @@ with aba_e:
 with aba_v:
     nomes = var[var.id_gpi.isin(leit.id_gpi)].set_index("id_gpi").nome.to_dict()
     gpi = st.selectbox("Variável", list(nomes), format_func=nomes.get)
+    unid = unidades.get(gpi, "")
+    sufixo = f" ({unid})" if unid else ""
+    st.caption(f"Unidade de medida: {unid or 'não cadastrada'} · Código GPI: {int(gpi)}")
     r = recortar(aplicar_limites(leit[leit.id_gpi == gpi], lim), "data")
     x = r.valor
     com_lim = r[r.minimo.notna() | r.maximo.notna()]
     p_fora = fora(com_lim.valor, com_lim).mean() * 100 if len(com_lim) else float("nan")
     for col, rotulo, valor, casas in zip(
-            st.columns(5), ["Mediana", "Média", "Desvio padrão", "Leituras", "Fora do limite (%)"],
+            st.columns(5),
+            [f"Mediana{sufixo}", f"Média{sufixo}", f"Desvio padrão{sufixo}", "Leituras", "Fora do limite (%)"],
             [x.median(), x.mean(), x.std(), len(x), p_fora], [3, 3, 3, 0, 1]):
         col.metric(rotulo, fmt(valor, casas))
     if r.empty:
@@ -302,12 +324,12 @@ with aba_v:
                 st.caption(f"{nome} varia no período: veja o gráfico mensal.")
         for nome, v, cor, traco in linhas:
             fig.add_vline(x=v, line_color=cor, line_dash=traco, line_width=3)
-            fig.add_scatter(x=[None], y=[None], mode="lines", name=f"{nome}: {fmt(v, 3)}",
+            fig.add_scatter(x=[None], y=[None], mode="lines", name=f"{nome}: {fmt(v, 3)}{sufixo}",
                             line=dict(color=cor, dash=traco, width=3))
-        fig.update_layout(yaxis_title="Leituras")
+        fig.update_layout(xaxis_title=f"{nomes[gpi]}{sufixo}", yaxis_title="Leituras")
         mostrar(fig)
         if acima:
-            st.caption(f"{acima} leitura(s) acima de {fmt(corte, 2)} (percentil 99) ficam fora dos gráficos, "
+            st.caption(f"{acima} leitura(s) acima de {fmt(corte, 2)}{sufixo} (percentil 99) ficam fora dos gráficos, "
                        "mas entram nas estatísticas.")
 
         st.markdown("##### Evolução mensal")
@@ -322,7 +344,7 @@ with aba_v:
         topo = max(v for v in [corte, lm.maximo.max(), lm.minimo.max()] if pd.notna(v))
         base_y = min(v for v in [x.min(), lm.minimo.min(), lm.maximo.min()] if pd.notna(v))
         folga = (topo - base_y) * 0.05 or 1
-        fig.update_yaxes(range=[base_y - folga, topo + folga])
+        fig.update_yaxes(range=[base_y - folga, topo + folga], title_text=unid or None)
         fig.update_xaxes(type="category")
         mostrar(fig)
 
