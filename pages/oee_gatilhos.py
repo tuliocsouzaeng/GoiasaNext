@@ -1,5 +1,6 @@
 """Gatilhos de análise de falha a partir das variáveis do GPI."""
 import json
+import numbers
 import os
 import re
 
@@ -45,7 +46,7 @@ def _para_float(serie):
 def _parse_data(serie):
     """Número de série do Sheets, AAAA-MM-DD ou DD/MM/AA(AA)."""
     def conv(x):
-        if isinstance(x, (int, float)):
+        if isinstance(x, numbers.Number):  # inclui inteiros do numpy
             return pd.to_datetime(x, unit="D", origin="1899-12-30", errors="coerce")
         x = str(x).strip()
         if re.match(r"\d{4}-", x):
