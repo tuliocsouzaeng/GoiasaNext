@@ -260,11 +260,15 @@ with aba_e:
     else:
         st.markdown("##### Eventos por variável")
         cont = ev.nome.value_counts().sort_values()
+        total = len(cont)
+        if total > 1:
+            n_top = st.slider("Variáveis no gráfico (mais eventos primeiro)", 1, total, min(10, total))
+            cont = cont.tail(n_top)  # ordem crescente: o fim são as que têm mais eventos
         fig = px.bar(x=cont.values, y=cont.index, orientation="h", text=cont.values,
                      labels={"x": "Eventos", "y": ""})
         fig.update_traces(textposition="outside", textfont_size=14, cliponaxis=False)
         fig.update_yaxes(tickfont_size=13, dtick=1, automargin=True)
-        mostrar(fig, max(450, 120 + 36 * len(cont)))  # cresce com o nº de variáveis
+        mostrar(fig, max(300, 80 + 32 * len(cont)))  # cresce com o nº de variáveis
         with st.expander("Lista de eventos"):
             st.dataframe(
                 ev[["disparo", "nome", "nivel", "regra", "inicio", "fim",
