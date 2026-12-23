@@ -255,27 +255,76 @@ with aba_e:
                 column_config={c: st.column_config.DateColumn(format="DD/MM/YYYY")
                                for c in ["disparo", "inicio", "fim"]})
 
+    st.markdown("##### Calendário: dias fora do limite")
+    c = recortar(diario[diario.id_gpi.isin(regras.id_gpi)], "data")
+    c = c[c.minimo.notna() | c.maximo.notna()].copy()
+    if not c.empty:
+        # mesma base da regra: mediana do dia ou, nas regras por leitura, os extremos do dia
+        por_leitura = c.id_gpi.isin(regras[regras.agregacao == "leitura"].id_gpi)
+        c["fora"] = fora(c.mediana, c)
+        c.loc[por_leitura, "fora"] = ((c.minimo_lido < c.minimo) | (c.maximo_lido > c.maximo))[por_leitura]
+        c["nome"] = c.id_gpi.map(var.set_index("id_gpi").nome)
+        m = c.pivot_table(index="nome", columns="data", values="fora", aggfunc="max")
+        m = m.astype(float).reindex(columns=pd.date_range(c.data.min(), c.data.max()))
+        fig = go.Figure(go.Heatmap(
+            z=m.values, x=m.columns, y=m.index, zmin=0, zmax=1, showscale=False, ygap=2,
+            colorscale=[[0, "#00CC96"], [0.5, "#00CC96"], [0.5, "#EF553B"], [1, "#EF553B"]],
+            hovertemplate="%{y}<br>%{x|%d/%m/%Y}<extra></extra>"))
+        mostrar(fig, 80 + 35 * len(m))
+        st.caption("Vermelho: fora do limite. Verde: dentro. Em branco: sem dado ou sem limite.")
+
 with aba_v:
     nomes = var[var.id_gpi.isin(leit.id_gpi)].set_index("id_gpi").nome.to_dict()
     gpi = st.selectbox("Variável", list(nomes), format_func=nomes.get)
-    s = recortar(diario[diario.id_gpi == gpi], "data")
-    x = recortar(leit[leit.id_gpi == gpi], "data").valor
-    for col, rotulo, valor in zip(st.columns(4), ["Mediana", "Média", "Desvio padrão", "Leituras"],
-                                  [x.median(), x.mean(), x.std(), len(x)]):
-        col.metric(rotulo, fmt(valor, 0 if rotulo == "Leituras" else 3))
-    if s.empty:
+    r = recortar(aplicar_limites(leit[leit.id_gpi == gpi], lim), "data")
+    x = r.valor
+    com_lim = r[r.minimo.notna() | r.maximo.notna()]
+    p_fora = fora(com_lim.valor, com_lim).mean() * 100 if len(com_lim) else float("nan")
+    for col, rotulo, valor, casas in zip(
+            st.columns(5), ["Mediana", "Média", "Desvio padrão", "Leituras", "Fora do limite (%)"],
+            [x.median(), x.mean(), x.std(), len(x), p_fora], [3, 3, 3, 0, 1]):
+        col.metric(rotulo, fmt(valor, casas))
+    if r.empty:
         st.info("Sem dados para os filtros selecionados.")
     else:
-        s = s.set_index("data").asfreq("D").reset_index()
-        fig = go.Figure()
-        for col, nome, linha in [("mediana", "Mediana", {}), ("media", "Média", dict(dash="dot")),
-                                 ("minimo", "Limite mínimo", dict(dash="dash", color="#EF553B")),
-                                 ("maximo", "Limite máximo", dict(dash="dash", color="#EF553B"))]:
-            if s[col].notna().any():
-                fig.add_scatter(x=s.data, y=s[col], name=nome, line=linha)
+        corte = x.quantile(0.99)
+        acima = int((x > corte).sum())
+
+        st.markdown("##### Distribuição das leituras")
+        fig = go.Figure(go.Histogram(x=x[x <= corte], nbinsx=40, showlegend=False))
+        linhas = [("Média", x.mean(), "#FFA15A", "dash"), ("Mediana", x.median(), "#00CC96", "dot")]
+        # linha de limite só quando é o mesmo em todo o período
+        for col, nome in [("minimo", "Limite mínimo"), ("maximo", "Limite máximo")]:
+            unicos = com_lim[col].dropna().unique()
+            if len(unicos) == 1:
+                linhas.append((nome, unicos[0], "#EF553B", "solid"))
+            elif len(unicos) > 1:
+                st.caption(f"{nome} varia no período: veja o gráfico mensal.")
+        for nome, v, cor, traco in linhas:
+            fig.add_vline(x=v, line_color=cor, line_dash=traco, line_width=3)
+            fig.add_scatter(x=[None], y=[None], mode="lines", name=f"{nome}: {fmt(v, 3)}",
+                            line=dict(color=cor, dash=traco, width=3))
+        fig.update_layout(yaxis_title="Leituras")
         mostrar(fig)
-        st.markdown("##### Desvio padrão diário")
-        mostrar(px.line(s, x="data", y="desvio", labels={"data": "", "desvio": ""}), 260)
+        if acima:
+            st.caption(f"{acima} leitura(s) acima de {fmt(corte, 2)} (percentil 99) ficam fora dos gráficos, "
+                       "mas entram nas estatísticas.")
+
+        st.markdown("##### Evolução mensal")
+        r = r.assign(mes=r.data.dt.strftime("%m/%Y"))
+        fig = go.Figure(go.Box(x=r.mes, y=r.valor, name="Leituras", boxpoints=False))
+        lm = r.groupby("mes", sort=False)[["minimo", "maximo"]].last()
+        for col, nome in [("minimo", "Limite mínimo"), ("maximo", "Limite máximo")]:
+            if lm[col].notna().any():
+                fig.add_scatter(x=lm.index, y=lm[col], name=nome, mode="markers",
+                                marker=dict(symbol="line-ew", size=40, color="#EF553B",
+                                            line=dict(width=3, color="#EF553B")))
+        topo = max(v for v in [corte, lm.maximo.max(), lm.minimo.max()] if pd.notna(v))
+        base_y = min(v for v in [x.min(), lm.minimo.min(), lm.maximo.min()] if pd.notna(v))
+        folga = (topo - base_y) * 0.05 or 1
+        fig.update_yaxes(range=[base_y - folga, topo + folga])
+        fig.update_xaxes(type="category")
+        mostrar(fig)
 
 with aba_t:
     sem_dados = var[~var.id_gpi.isin(leit.id_gpi)].nome.tolist()
