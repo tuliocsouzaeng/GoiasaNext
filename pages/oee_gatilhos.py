@@ -76,7 +76,7 @@ def para_longo(dados: pd.DataFrame) -> pd.DataFrame:
     col_data, col_bat = dados.columns[:2]
     partes = []
     for col in dados.columns[2:]:
-        m = re.search(r"(?:^|\n)\s*(\d+)\s+-\s", col)  # código do GPI
+        m = re.search(r"^\s*(?:\d{4}\s+)?(\d+)\s*-", col)  # código do GPI
         if not m:
             continue
         partes.append(pd.DataFrame({
