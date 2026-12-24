@@ -33,6 +33,27 @@ def carregar_aba(planilha, aba=None):
     return pd.DataFrame(v[1:], columns=v[0])
 
 
+PADRAO_GPI = re.compile(r"^\s*(?:\d{4}\s+)?(\d+)\s*-")  # código do GPI no cabeçalho
+
+
+@st.cache_data(ttl=300, max_entries=1, show_spinner="Carregando dados do GPI...")
+def carregar_dados(codigos, bloco=3000):
+    """Lê "Dados" em blocos, só com as colunas do cadastro e sem linhas vazias."""
+    ws = get_gspread_client().open("Dados").sheet1
+    cab = ws.row_values(1)
+    usar = [0, 1] + [i for i, c in enumerate(cab)
+                     if i > 1 and (m := PADRAO_GPI.search(c)) and int(m.group(1)) in codigos]
+    ultima_col = gspread.utils.rowcol_to_a1(1, len(cab)).rstrip("1")
+    linhas = []
+    for ini in range(2, ws.row_count + 1, bloco):
+        fim = min(ini + bloco - 1, ws.row_count)
+        for row in ws.get(f"A{ini}:{ultima_col}{fim}", value_render_option="UNFORMATTED_VALUE"):
+            sel = [row[i] if i < len(row) else "" for i in usar]  # a API corta vazios no fim
+            if any(v != "" for v in sel[2:]):
+                linhas.append(sel)
+    return pd.DataFrame(linhas, columns=[cab[i] for i in usar])
+
+
 def _para_float(serie):
     """Aceita 0,42 / 0.42 / 1.234,5 e números já numéricos."""
     if pd.api.types.is_numeric_dtype(serie):
@@ -76,13 +97,18 @@ def para_longo(dados: pd.DataFrame) -> pd.DataFrame:
     col_data, col_bat = dados.columns[:2]
     partes = []
     for col in dados.columns[2:]:
-        m = re.search(r"^\s*(?:\d{4}\s+)?(\d+)\s*-", col)  # código do GPI
+        m = PADRAO_GPI.search(col)
         if not m:
             continue
+        valor = _para_float(dados[col])
+        tem = valor.notna()  # filtra antes de montar, para poupar memória
         partes.append(pd.DataFrame({
-            "data": dados[col_data], "batelada": _para_float(dados[col_bat]),
-            "id_gpi": int(m.group(1)), "valor": _para_float(dados[col])}))
-    longo = pd.concat(partes).dropna(subset=["valor"])
+            "data": dados.loc[tem, col_data], "batelada": dados.loc[tem, col_bat],
+            "id_gpi": int(m.group(1)), "valor": valor[tem]}))
+    if not partes:
+        return pd.DataFrame(columns=["data", "batelada", "id_gpi", "valor"])
+    longo = pd.concat(partes, ignore_index=True)
+    longo["batelada"] = _para_float(longo["batelada"])
     longo["data"] = _parse_data(longo["data"])
     return longo.dropna(subset=["data"]).sort_values(["id_gpi", "data", "batelada"])
 
@@ -155,7 +181,6 @@ def calcular_eventos(leit, diario, lim, regras, var) -> pd.DataFrame:
 
 
 # _________________________ Dados ______________________________
-dados = carregar_aba("Dados")
 var = carregar_aba("Cadastros_OEE", "Variavel").copy()
 lim = carregar_aba("Cadastros_OEE", "Limite").copy()
 regras = carregar_aba("Cadastros_OEE", "Regra").copy()
@@ -171,7 +196,8 @@ regras = regras[regras["ativo"].astype(str).str.strip().str.lower() == "sim"]
 unidades = {g: str(u).strip() for g, u in zip(var.id_gpi, var.unidade)
             if pd.notna(u) and str(u).strip()}
 
-leit = para_longo(dados)
+codigos = tuple(sorted(int(i) for i in var.id_gpi.dropna()))
+leit = para_longo(carregar_dados(codigos))
 leit = leit[leit.id_gpi.isin(var.id_gpi)]
 negativos = leit[leit.valor < 0]
 leit = leit[leit.valor >= 0]
