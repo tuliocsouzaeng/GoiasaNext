@@ -193,6 +193,7 @@ for c in ["vigencia_inicio", "vigencia_fim"]:
 for c in ["id_gpi", "n_consecutivos"]:
     regras[c] = _para_float(regras[c])
 regras = regras[regras["ativo"].astype(str).str.strip().str.lower() == "sim"]
+
 unidades = {g: str(u).strip() for g, u in zip(var.id_gpi, var.unidade)
             if pd.notna(u) and str(u).strip()}
 
@@ -222,6 +223,11 @@ with st.expander("Filtros"):
     produto = st.selectbox("Produto (limites)", ["Convencional", "Orgânico"])
     periodo = st.date_input("Período", value=(data_min, data_max), min_value=data_min,
                             max_value=data_max, format="DD/MM/YYYY")
+    nomes_var = var.dropna(subset=["id_gpi"]).set_index("id_gpi").nome.to_dict()
+    sel_vars = st.multiselect(
+        "Variável (nome ou ID GPI)", sorted(nomes_var, key=nomes_var.get),
+        format_func=lambda i: f"{int(i)} - {nomes_var[i]}",
+        help="Filtra os eventos e o calendário. Vazio = todas.")
 p0, p1 = map(pd.Timestamp, periodo if len(periodo) == 2 else (data_min, data_max))
 contexto_ph.markdown(
     f'<div class="contexto">{", ".join(safras) or "todas as safras"} · {produto.lower()} · '
@@ -242,6 +248,8 @@ def recortar(t, col):
 
 if not ev.empty:
     ev = recortar(ev, "disparo")
+    if sel_vars:
+        ev = ev[ev.id_gpi.isin(sel_vars)]
 
 # _________________________ Cards ______________________________
 h1, h2, h3 = st.columns(3)
@@ -306,6 +314,8 @@ with aba_e:
     st.markdown("##### Calendário: dias fora do limite")
     c = recortar(diario[diario.id_gpi.isin(regras.id_gpi)], "data")
     c = c[c.minimo.notna() | c.maximo.notna()].copy()
+    if sel_vars:
+        c = c[c.id_gpi.isin(sel_vars)]
     if not c.empty:
         # mesma base da regra: mediana do dia ou, nas regras por leitura, os extremos do dia
         por_leitura = c.id_gpi.isin(regras[regras.agregacao == "leitura"].id_gpi)
@@ -323,7 +333,7 @@ with aba_e:
 
 with aba_v:
     nomes = var[var.id_gpi.isin(leit.id_gpi)].set_index("id_gpi").nome.to_dict()
-    gpi = st.selectbox("Variável", list(nomes), format_func=nomes.get)
+    gpi = st.selectbox("Variável", list(nomes), format_func=lambda i: f"{int(i)} - {nomes[i]}")
     unid = unidades.get(gpi, "")
     sufixo = f" ({unid})" if unid else ""
     st.caption(f"Unidade de medida: {unid or 'não cadastrada'} · Código GPI: {int(gpi)}")
@@ -332,8 +342,7 @@ with aba_v:
     com_lim = r[r.minimo.notna() | r.maximo.notna()]
     p_fora = fora(com_lim.valor, com_lim).mean() * 100 if len(com_lim) else float("nan")
     for col, rotulo, valor, casas in zip(
-            st.columns(5),
-            [f"Mediana{sufixo}", f"Média{sufixo}", f"Desvio padrão{sufixo}", "Leituras", "Fora do limite (%)"],
+            st.columns(5), [f"Mediana{sufixo}", f"Média{sufixo}", f"Desvio padrão{sufixo}", "Leituras", "Fora do limite (%)"],
             [x.median(), x.mean(), x.std(), len(x), p_fora], [3, 3, 3, 0, 1]):
         col.metric(rotulo, fmt(valor, casas))
     if r.empty:
