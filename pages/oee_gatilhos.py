@@ -202,6 +202,8 @@ leit = para_longo(carregar_dados(codigos))
 leit = leit[leit.id_gpi.isin(var.id_gpi)]
 negativos = leit[leit.valor < 0]
 leit = leit[leit.valor >= 0]
+# moagem zero é parada (conta na Disponibilidade), não perda de Desempenho
+leit = leit[~((leit.id_gpi == 12777) & (leit.valor == 0))]
 
 # _________________________ Cabeçalho e filtros ______________________________
 st.markdown("""
