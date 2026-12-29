@@ -5,6 +5,7 @@ import os
 import re
 
 import gspread
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -25,7 +26,6 @@ def get_gspread_client():
     return gspread.service_account_from_dict(info)
 
 
-@st.cache_data(ttl=300)
 def carregar_aba(planilha, aba=None):
     arq = get_gspread_client().open(planilha)
     ws = arq.worksheet(aba) if aba else arq.sheet1
@@ -36,7 +36,6 @@ def carregar_aba(planilha, aba=None):
 PADRAO_GPI = re.compile(r"^\s*(?:\d{4}\s+)?(\d+)\s*-")  # código do GPI no cabeçalho
 
 
-@st.cache_data(ttl=300, max_entries=1, show_spinner="Carregando dados do GPI...")
 def carregar_dados(codigos, bloco=3000):
     """Lê "Dados" em blocos, só com as colunas do cadastro e sem linhas vazias."""
     ws = get_gspread_client().open("Dados").sheet1
@@ -115,12 +114,20 @@ def para_longo(dados: pd.DataFrame) -> pd.DataFrame:
 
 def aplicar_limites(df: pd.DataFrame, lim: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df["minimo"] = df["maximo"] = float("nan")
+    minimo = np.full(len(df), np.nan)
+    maximo = np.full(len(df), np.nan)
+    linhas_por_id = df.groupby("id_gpi").indices  # evita varrer a base a cada limite
+    datas = df["data"].to_numpy()
     for r in lim.itertuples():
-        m = (df.id_gpi == r.id_gpi) & (df.data >= r.vigencia_inicio)
+        idx = linhas_por_id.get(r.id_gpi)
+        if idx is None or pd.isna(r.vigencia_inicio):
+            continue
+        m = datas[idx] >= r.vigencia_inicio.to_datetime64()
         if pd.notna(r.vigencia_fim):
-            m &= df.data <= r.vigencia_fim
-        df.loc[m, ["minimo", "maximo"]] = r.minimo, r.maximo
+            m &= datas[idx] <= r.vigencia_fim.to_datetime64()
+        minimo[idx[m]] = r.minimo
+        maximo[idx[m]] = r.maximo
+    df["minimo"], df["maximo"] = minimo, maximo
     return df
 
 
@@ -138,35 +145,33 @@ def resumo_diario(leit: pd.DataFrame, lim: pd.DataFrame) -> pd.DataFrame:
 
 def eventos(serie: pd.DataFrame, n: int, por_dia: bool) -> list[dict]:
     """Sequências de n ou mais pontos fora. Dia sem dado quebra a sequência."""
-    achados, atual = [], []
-    anterior = None
-    for r in serie.itertuples():
-        salto = anterior is not None and (r.data - anterior).days > 1
-        if salto or not r.fora:
-            if len(atual) >= n:
-                achados.append(atual)
-            atual = []
-        if r.fora:
-            atual.append(r)
-        anterior = r.data
-    if len(atual) >= n:
-        achados.append(atual)
-    ultimo = serie.data.max()
-    return [{"inicio": e[0].data, "fim": e[-1].data,
-             "disparo": e[n - 1].data,
-             "duracao": len(e), "unidade_duracao": "dias" if por_dia else "leituras",
-             "situacao": "Aberto" if e[-1].data == ultimo else "Encerrado"}
-            for e in achados]
+    marca = serie["fora"].astype(bool)
+    salto = serie["data"].diff().dt.days > 1
+    grupo = (marca.ne(marca.shift()) | salto).cumsum()
+    f = pd.DataFrame({"data": serie["data"], "g": grupo})[marca]
+    if f.empty:
+        return []
+    r = f.groupby("g")["data"].agg(inicio="first", fim="last", duracao="size")
+    r = r[r.duracao >= n]
+    disparo = f[f.groupby("g").cumcount() == n - 1].set_index("g")["data"]
+    ultimo = serie["data"].max()
+    unidade = "dias" if por_dia else "leituras"
+    return [{"inicio": e.inicio, "fim": e.fim, "disparo": disparo[e.Index],
+             "duracao": e.duracao, "unidade_duracao": unidade,
+             "situacao": "Aberto" if e.fim == ultimo else "Encerrado"}
+            for e in r.itertuples()]
 
 
 def calcular_eventos(leit, diario, lim, regras, var) -> pd.DataFrame:
     linhas = []
+    por_id = dict(tuple(diario.groupby("id_gpi")))
+    leituras = dict(tuple(leit.groupby("id_gpi")))
     for r in regras.itertuples():
         if r.agregacao == "leitura":
-            s = aplicar_limites(leit[leit.id_gpi == r.id_gpi], lim)
+            s = aplicar_limites(leituras.get(r.id_gpi, leit.iloc[:0]), lim)
             s["fora"] = fora(s.valor, s)
         else:
-            s = diario[diario.id_gpi == r.id_gpi].copy()
+            s = por_id.get(r.id_gpi, diario.iloc[:0]).copy()
             s["fora"] = fora(s[r.agregacao], s)
         if s.empty:
             continue
@@ -180,30 +185,44 @@ def calcular_eventos(leit, diario, lim, regras, var) -> pd.DataFrame:
         "disparo", ascending=False)
 
 
-# _________________________ Dados ______________________________
-var = carregar_aba("Cadastros_OEE", "Variavel").copy()
-lim = carregar_aba("Cadastros_OEE", "Limite").copy()
-regras = carregar_aba("Cadastros_OEE", "Regra").copy()
+# _________________________ Dados (processados uma vez e guardados em cache) ______________
+@st.cache_data(ttl=1800, max_entries=1, show_spinner="Carregando dados do GPI...")
+def preparar():
+    var = carregar_aba("Cadastros_OEE", "Variavel").copy()
+    lim = carregar_aba("Cadastros_OEE", "Limite").copy()
+    regras = carregar_aba("Cadastros_OEE", "Regra").copy()
 
-var["id_gpi"] = _para_float(var["id_gpi"])
-for c in ["id_gpi", "minimo", "maximo"]:
-    lim[c] = _para_float(lim[c])
-for c in ["vigencia_inicio", "vigencia_fim"]:
-    lim[c] = _parse_data(lim[c])
-for c in ["id_gpi", "n_consecutivos"]:
-    regras[c] = _para_float(regras[c])
-regras = regras[regras["ativo"].astype(str).str.strip().str.lower() == "sim"]
+    var["id_gpi"] = _para_float(var["id_gpi"])
+    for c in ["id_gpi", "minimo", "maximo"]:
+        lim[c] = _para_float(lim[c])
+    for c in ["vigencia_inicio", "vigencia_fim"]:
+        lim[c] = _parse_data(lim[c])
+    for c in ["id_gpi", "n_consecutivos"]:
+        regras[c] = _para_float(regras[c])
+    regras = regras[regras["ativo"].astype(str).str.strip().str.lower() == "sim"]
 
-unidades = {g: str(u).strip() for g, u in zip(var.id_gpi, var.unidade)
-            if pd.notna(u) and str(u).strip()}
+    unidades = {g: str(u).strip() for g, u in zip(var.id_gpi, var.unidade)
+                if pd.notna(u) and str(u).strip()}
 
-codigos = tuple(sorted(int(i) for i in var.id_gpi.dropna()))
-leit = para_longo(carregar_dados(codigos))
-leit = leit[leit.id_gpi.isin(var.id_gpi)]
-negativos = leit[leit.valor < 0]
-leit = leit[leit.valor >= 0]
-# moagem zero é parada (conta na Disponibilidade), não perda de Desempenho
-leit = leit[~((leit.id_gpi == 12777) & (leit.valor == 0))]
+    codigos = tuple(sorted(int(i) for i in var.id_gpi.dropna()))
+    leit = para_longo(carregar_dados(codigos))
+    leit = leit[leit.id_gpi.isin(var.id_gpi)]
+    negativos = leit[leit.valor < 0]
+    leit = leit[leit.valor >= 0]
+    # moagem zero é parada (conta na Disponibilidade), não perda de Desempenho
+    leit = leit[~((leit.id_gpi == 12777) & (leit.valor == 0))]
+    return var, lim, regras, unidades, leit, negativos
+
+
+@st.cache_data(ttl=1800, max_entries=2, show_spinner="Calculando eventos...")
+def calcular(produto):
+    var, lim, regras, _, leit, _ = preparar()
+    lim = lim[lim["produto"].isin(["ambos", produto])]
+    diario = resumo_diario(leit, lim)
+    return lim, diario, calcular_eventos(leit, diario, lim, regras, var)
+
+
+var, lim, regras, unidades, leit, negativos = preparar()
 
 # _________________________ Cabeçalho e filtros ______________________________
 st.markdown("""
@@ -214,6 +233,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 st.title("Gatilhos de Análise de Falha")
 contexto_ph = st.empty()
+if st.button("Atualizar dados", help="Relê as planilhas. Sem isso, os dados são relidos a cada 30 min."):
+    preparar.clear()
+    calcular.clear()
+    st.rerun()
 
 if leit.empty:
     st.info("Nenhuma variável do cadastro foi encontrada nos dados.")
@@ -235,10 +258,8 @@ contexto_ph.markdown(
     f'<div class="contexto">{", ".join(safras) or "todas as safras"} · {produto.lower()} · '
     f'{p0:%d/%m/%Y} a {p1:%d/%m/%Y}</div>', unsafe_allow_html=True)
 
-lim = lim[lim["produto"].isin(["ambos", produto.lower()])]
 # os eventos são calculados sobre a base completa e só depois filtrados
-diario = resumo_diario(leit, lim)
-ev = calcular_eventos(leit, diario, lim, regras, var)
+lim, diario, ev = calcular(produto.lower())
 
 
 def recortar(t, col):
@@ -288,9 +309,10 @@ with h3:
             """)
 
 # _________________________ Aprofundar ______________________________
-aba_e, aba_v, aba_t = st.tabs(["Eventos", "Variável", "Detalhes técnicos"])
+visao = st.radio("Visão", ["Eventos", "Variável", "Detalhes técnicos"], horizontal=True,
+                 label_visibility="collapsed")
 
-with aba_e:
+if visao == "Eventos":
     if ev.empty:
         st.info("Nenhum evento para os filtros selecionados.")
     else:
@@ -333,7 +355,9 @@ with aba_e:
         mostrar(fig, 80 + 35 * len(m))
         st.caption("Vermelho: fora do limite. Verde: dentro. Em branco: sem dado ou sem limite.")
 
-with aba_v:
+# fragmento: trocar de variável redesenha só este trecho
+@getattr(st, "fragment", lambda f: f)
+def visao_variavel():
     nomes = var[var.id_gpi.isin(leit.id_gpi)].set_index("id_gpi").nome.to_dict()
     gpi = st.selectbox("Variável", list(nomes), format_func=lambda i: f"{int(i)} - {nomes[i]}")
     unid = unidades.get(gpi, "")
@@ -389,7 +413,11 @@ with aba_v:
         fig.update_xaxes(type="category")
         mostrar(fig)
 
-with aba_t:
+
+if visao == "Variável":
+    visao_variavel()
+
+if visao == "Detalhes técnicos":
     sem_dados = var[~var.id_gpi.isin(leit.id_gpi)].nome.tolist()
     if sem_dados:
         st.info("Sem dados na exportação: " + ", ".join(sem_dados))
