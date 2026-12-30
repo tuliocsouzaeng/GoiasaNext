@@ -397,6 +397,27 @@ def visao_variavel():
             st.caption(f"{acima} leitura(s) acima de {fmt(corte, 2)}{sufixo} (percentil 99) ficam fora dos gráficos, "
                        "mas entram nas estatísticas.")
 
+        st.markdown("##### Comparativo: leituras fora do limite")
+        agrupar = st.radio("Comparar por", ["Ano", "Mês", "Semana"], index=0, horizontal=True)
+        if com_lim.empty:
+            st.info("Sem limite cadastrado para esta variável no período.")
+        else:
+            freq, formato = {"Ano": ("Y", "%Y"), "Mês": ("M", "%m/%Y"),
+                             "Semana": ("W-SUN", "%d/%m/%y")}[agrupar]
+            comp = (pd.DataFrame({"periodo": com_lim.data.dt.to_period(freq).dt.start_time,
+                                  "fora": fora(com_lim.valor, com_lim)})
+                    .groupby("periodo")["fora"].agg(["mean", "sum", "size"]).reset_index())
+            comp["pct"] = comp["mean"] * 100
+            fig = go.Figure(go.Bar(
+                x=comp.periodo.dt.strftime(formato), y=comp.pct, marker_color="#EF553B",
+                text=[fmt(v, 1) for v in comp.pct] if len(comp) <= 16 else None, textposition="outside",
+                customdata=comp[["sum", "size"]].to_numpy(), cliponaxis=False,
+                hovertemplate="%{x}<br>%{y:.1f}% fora<br>%{customdata[0]} de %{customdata[1]} leituras<extra></extra>"))
+            fig.update_xaxes(type="category",
+                             title_text="Semana (início na segunda-feira)" if agrupar == "Semana" else None)
+            fig.update_yaxes(title_text="Fora do limite (%)", range=[0, 110])
+            mostrar(fig, 340)
+
         st.markdown("##### Evolução mensal")
         r = r.assign(mes=r.data.dt.strftime("%m/%Y"))
         fig = go.Figure(go.Box(x=r.mes, y=r.valor, name="Leituras", boxpoints=False))
