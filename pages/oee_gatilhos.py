@@ -20,8 +20,8 @@ if not st.session_state.get("authenticated", False):
 # _________________________ Parâmetros do gatilho em janela móvel ______________________________
 # substitui as regras "mediana" da aba Regra; as regras "leitura" seguem como cadastradas
 JANELA_DIAS = 7               # dias operacionais (moagem positiva)
-LIMITE_JUSTIFICATIVA = 0.05   # percentual fora ACIMA disto abre evento
-LIMITE_ANALISE = 0.20
+LIMITE_JUSTIFICATIVA = 0.10   # percentual fora ACIMA disto abre evento
+LIMITE_ANALISE = 0.30
 LIMITE_CRONICO = 0.50
 COBERTURA_MINIMA = 0.80       # fração dos dias da janela com leitura válida e limite vigente
 ID_MOAGEM = 12777             # cana/hora efetiva: define o dia operacional
@@ -200,7 +200,7 @@ def janelas_moveis(leit, lim, ids) -> pd.DataFrame:
 
 
 def consolidar(j: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Um evento ativo por variável: abre acima de 5%, só sobe de nível e encerra em <= 5%.
+    """Um evento ativo por variável: abre acima de 10%, só sobe de nível e encerra em <= 10%.
 
     Janelas inválidas são ignoradas (não abrem, não escalonam, não encerram).
     Devolve os eventos e o nível vigente em cada dia (0 = normal), para o calendário.
@@ -358,11 +358,11 @@ with h1:
             Conforme a aba **Regra**:
 
             - **mediana** (agora janela de 7 dias): % das leituras fora do limite nos últimos 7 dias
-              operacionais. Acima de 5%: justificativa; acima de 20%: análise de falha;
-              acima de 50%: análise por desvio crônico;
+              operacionais. Até 10%: normal; acima de 10%: justificativa;
+              acima de 30%: análise de falha; acima de 50%: desvio crônico;
             - **leitura**: N leituras seguidas fora.
 
-            Na janela, há um só evento por variável até voltar a 5% ou menos, e ele mantém o maior
+            Na janela, há um só evento por variável até voltar a 10% ou menos, e ele mantém o maior
             nível atingido. A janela exige leitura em pelo menos 6 dos 7 dias.
 
             O evento é datado pelo dia em que a regra disparou.
@@ -372,7 +372,7 @@ with h2:
         st.metric("Abertos no último dado", 0 if ev.empty else int((ev.situacao == "Aberto").sum()))
         with st.popover("ⓘ"):
             st.write("""
-            Na janela de 7 dias: eventos ainda não encerrados por uma janela válida com 5% ou menos.
+            Na janela de 7 dias: eventos ainda não encerrados por uma janela válida com 10% ou menos.
             Nas regras por leitura: a sequência fora continua no **último dia com dado** da variável.
 
             Só entram os eventos que dispararam dentro do período e da safra filtrados.
@@ -387,6 +387,19 @@ with h3:
 
             Uma variável com vários eventos conta uma vez só.
             """)
+
+st.markdown("##### Eventos por classe")
+niveis_ev = pd.Series(dtype=str) if ev.empty else ev.nivel.astype(str).str.strip().str.lower()
+classes = {"justificativa": "Justificativa", "análise": "Análise de falha",
+           "desvio crônico": "Desvio crônico"}
+for col, (chave, rotulo) in zip(st.columns(len(classes)), classes.items()):
+    with col:
+        with st.container(border=True):
+            st.metric(rotulo, int((niveis_ev == chave).sum()))
+st.caption("Cada evento conta uma vez, na classe mais alta que atingiu.")
+outros = niveis_ev[~niveis_ev.isin(classes)].value_counts()
+if not outros.empty:
+    st.caption("Outras classes (aba Regra): " + ", ".join(f"{k}: {v}" for k, v in outros.items()))
 
 # _________________________ Aprofundar ______________________________
 visao = st.radio("Visão", ["Eventos", "Variável", "Detalhes técnicos"], horizontal=True,
