@@ -361,6 +361,11 @@ st.markdown("""
 <style>
 [data-testid="stMetricValue"] { font-size: 2.2rem; font-weight: 700; }
 .contexto { opacity: 0.65; font-size: 0.9rem; margin-bottom: 0.6rem; }
+.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.75rem; margin-bottom: 0.75rem; }
+.card { border: 1px solid rgba(128, 128, 128, 0.3); border-radius: 0.5rem; padding: 0.9rem; text-align: center; }
+.card-titulo { font-size: 0.9rem; }
+.card-valor { font-size: 2.2rem; font-weight: 700; line-height: 1.3; }
+.card-detalhe { font-size: 0.8rem; opacity: 0.65; line-height: 1.5; }
 </style>
 """, unsafe_allow_html=True)
 st.title("Gatilhos de Análise de Falha")
@@ -407,57 +412,50 @@ if not ev.empty:
         ev = ev[ev.id_gpi.isin(sel_vars)]
 
 # _________________________ Cards ______________________________
-h1, h2, h3 = st.columns(3)
-with h1:
-    with st.container(border=True):
-        st.metric("Eventos disparados", len(ev))
-        with st.popover("ⓘ"):
-            st.write("""
-            Conforme a aba **Regra**:
-
-            - **mediana** (agora janela de 7 dias): % das leituras fora do limite nos últimos 7 dias
-              operacionais. Até 10%: normal; acima de 10%: justificativa;
-              acima de 30%: análise de falha; acima de 50%: desvio crônico;
-            - **leitura**: N leituras seguidas fora.
-
-            Na janela, há um só evento por variável até voltar a 10% ou menos, e ele mantém o maior
-            nível atingido. A janela exige leitura em pelo menos 6 dos 7 dias.
-
-            O evento é datado pelo dia em que a regra disparou.
-            """)
-with h2:
-    with st.container(border=True):
-        st.metric("Abertos no último dado", 0 if ev.empty else int((ev.situacao == "Aberto").sum()))
-        with st.popover("ⓘ"):
-            st.write("""
-            Na janela de 7 dias: eventos ainda não encerrados por uma janela válida com 10% ou menos.
-            Nas regras por leitura: a sequência fora continua no **último dia com dado** da variável.
-
-            Só entram os eventos que dispararam dentro do período e da safra filtrados.
-            "Aberto" não indica se a análise foi feita.
-            """)
-with h3:
-    with st.container(border=True):
-        st.metric("Variáveis com evento", 0 if ev.empty else ev.id_gpi.nunique())
-        with st.popover("ⓘ"):
-            st.write("""
-            Quantidade de variáveis diferentes com **pelo menos um evento** no período e na safra filtrados.
-
-            Uma variável com vários eventos conta uma vez só.
-            """)
-
-st.markdown("##### Eventos por classe")
 niveis_ev = pd.Series(dtype=str) if ev.empty else ev.nivel.astype(str).str.strip().str.lower()
 classes = {"justificativa": "Justificativa", "análise": "Análise de falha",
            "desvio crônico": "Desvio crônico"}
-for col, (chave, rotulo) in zip(st.columns(len(classes)), classes.items()):
-    with col:
-        with st.container(border=True):
-            st.metric(rotulo, int((niveis_ev == chave).sum()))
-st.caption("Cada evento conta uma vez, na classe mais alta que atingiu.")
+por_classe = "<br>".join(f"{rotulo}: {int((niveis_ev == chave).sum())}"
+                         for chave, rotulo in classes.items())
+cards = [
+    ("Eventos disparados", len(ev), por_classe),
+    ("Abertos no último dado", 0 if ev.empty else int((ev.situacao == "Aberto").sum()),
+     "Ainda não encerrados"),
+    ("Variáveis com evento", 0 if ev.empty else ev.id_gpi.nunique(),
+     "Com pelo menos um evento"),
+]
+st.markdown(
+    '<div class="cards">' + "".join(
+        f'<div class="card"><div class="card-titulo">{titulo}</div>'
+        f'<div class="card-valor">{valor}</div>'
+        f'<div class="card-detalhe">{detalhe}</div></div>'
+        for titulo, valor, detalhe in cards) + "</div>",
+    unsafe_allow_html=True)
+
 outros = niveis_ev[~niveis_ev.isin(classes)].value_counts()
 if not outros.empty:
     st.caption("Outras classes (aba Regra): " + ", ".join(f"{k}: {v}" for k, v in outros.items()))
+
+with st.popover("Como são contados os eventos"):
+    st.markdown("""
+**Eventos disparados**, conforme a aba **Regra**:
+
+- **mediana** (agora janela de 7 dias): % das leituras fora do limite nos últimos 7 dias
+  operacionais. Até 10%: normal; acima de 10%: justificativa;
+  acima de 30%: análise de falha; acima de 50%: desvio crônico;
+- **leitura**: N leituras seguidas fora.
+
+Na janela, há um só evento por variável até voltar a 10% ou menos, e ele mantém o maior
+nível atingido. A janela exige leitura em pelo menos 6 dos 7 dias.
+Cada evento conta uma vez, na classe mais alta que atingiu, e é datado pelo dia em que a regra disparou.
+
+**Abertos no último dado**: na janela de 7 dias, eventos ainda não encerrados por uma janela válida
+com 10% ou menos. Nas regras por leitura, a sequência fora continua no último dia com dado da variável.
+Só entram os eventos que dispararam dentro do período e da safra filtrados.
+"Aberto" não indica se a análise foi feita.
+
+**Variáveis com evento**: variáveis diferentes com pelo menos um evento no período e na safra filtrados.
+""")
 
 # _________________________ Aprofundar ______________________________
 visao = st.radio("Visão", ["Eventos", "Variável", "Detalhes técnicos"], horizontal=True,
@@ -530,15 +528,16 @@ if visao == "Eventos":
         m = m.astype(float).reindex(columns=datas)
         textos = c.pivot_table(index="nome", columns="data", values="texto", aggfunc="first")
         textos = textos.reindex(index=m.index, columns=datas).fillna("")
-        cores = ["#00CC96", "#FECB52", "#FFA15A", "#EF553B"]
+        # duas cores: qualquer nível acima de zero é vermelho; dias sem avaliação seguem em branco
+        z = m.gt(0).astype(float).where(m.notna())
+        verde, vermelho = "#00CC96", "#EF553B"
         fig = go.Figure(go.Heatmap(
-            z=m.values, x=m.columns, y=m.index, zmin=-0.5, zmax=3.5, showscale=False, ygap=2,
-            colorscale=[[p / 4, cor] for i, cor in enumerate(cores) for p in (i, i + 1)],
+            z=z.values, x=m.columns, y=m.index, zmin=0, zmax=1, showscale=False, ygap=2,
+            colorscale=[[0, verde], [0.5, verde], [0.5, vermelho], [1, vermelho]],
             customdata=textos.values,
             hovertemplate="%{y}<br>%{x|%d/%m/%Y}<br>%{customdata}<extra></extra>"))
         mostrar(fig, 80 + 35 * len(m))
-        st.caption("Verde: normal. Amarelo: justificativa. Laranja: análise de falha. Vermelho: desvio crônico "
-                   "(nas regras por leitura, vermelho = fora do limite). Em branco: sem avaliação.")
+        st.caption("Verde: normal. Vermelho: com evento ativo ou fora do limite. Em branco: sem avaliação.")
 
 
 # _________________________ CEP: cartas I e MR ______________________________
@@ -586,7 +585,6 @@ def grafico_carta(s, y, sinal, texto, linhas, nome, titulo_y, sufixo, especifica
 
 def secao_cep(serie, r, gpi, unid, sufixo):
     """CEP da variável selecionada. "serie" é o histórico completo; "r", o recorte filtrado."""
-    st.markdown("##### Controle estatístico de processo (I-MR)")
     ativas = st.multiselect("Regras habilitadas", list(REGRAS_CEP), default=list(REGRAS_CEP),
                             format_func=REGRAS_CEP.get, key="cep_regras")
     modo = st.radio("Referência estatística", ["Período filtrado", "Período histórico fixo"],
@@ -652,7 +650,8 @@ def secao_cep(serie, r, gpi, unid, sufixo):
                "acima do LSC e segue a opção WE 1. Amplitudes e sequências reiniciam a cada safra.")
 
     qualquer = sinal_i | sinal_mr
-    with st.expander(f"Sinais detectados ({int(qualquer.sum())} leituras)"):
+    # o Streamlit não permite expander dentro de expander: aqui usamos um botão liga/desliga
+    if st.toggle(f"Mostrar sinais detectados ({int(qualquer.sum())} leituras)", key="cep_sinais"):
         if not qualquer.any():
             st.write("Nenhum sinal com as regras habilitadas.")
         else:
@@ -750,7 +749,8 @@ def visao_variavel():
         fig.update_xaxes(type="category")
         mostrar(fig)
 
-        secao_cep(serie, r, gpi, unid, sufixo)
+        with st.expander("Controle estatístico de processo (I-MR)"):
+            secao_cep(serie, r, gpi, unid, sufixo)
 
         with st.expander("Mais detalhes"):
             t = r.sort_values(["data", "batelada"], ascending=False)
