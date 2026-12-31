@@ -362,7 +362,7 @@ st.markdown("""
 [data-testid="stMetricValue"] { font-size: 2.2rem; font-weight: 700; }
 .contexto { opacity: 0.65; font-size: 0.9rem; margin-bottom: 0.6rem; }
 .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.75rem; margin-bottom: 0.75rem; }
-.card { border: 1px solid rgba(128, 128, 128, 0.3); border-radius: 0.5rem; padding: 0.9rem; text-align: center; }
+.card { border: 1px solid rgba(128, 128, 128, 0.3); border-radius: 0.5rem; padding: 0.9rem; }
 .card-titulo { font-size: 0.9rem; }
 .card-valor { font-size: 2.2rem; font-weight: 700; line-height: 1.3; }
 .card-detalhe { font-size: 0.8rem; opacity: 0.65; line-height: 1.5; }
