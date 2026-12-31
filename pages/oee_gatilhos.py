@@ -670,111 +670,6 @@ def secao_cep(serie, r, gpi, unid, sufixo):
                 })
 
 
-# _________________________ Capacidade e desempenho do processo ______________________________
-MIN_OBS_CAPACIDADE = 25
-CLASSES_CAPACIDADE = [(1.67, "Excelente"), (1.33, "Satisfatório"),  # (piso, rótulo), decrescente
-                      (1.00, "Marginal"), (0.0, "Insuficiente")]
-CLASSE_NEGATIVA = "Média fora da especificação"
-# critérios heurísticos das advertências
-MAX_PCT_3SIGMA = 0.01      # fração de pontos além de 3σ
-MAX_PCT_SINAIS = 0.05      # fração de pontos com qualquer regra do CEP
-MAX_AUTOCORR = 0.30        # |autocorrelação| de defasagem 1
-MAX_ASSIMETRIA, MAX_CURTOSE = 1.0, 2.0   # curtose em excesso
-
-
-def marcar_vigencia(serie, lim, gpi):
-    """Vigência aplicada a cada leitura, na mesma precedência de aplicar_limites."""
-    s = serie.copy()
-    s["vig_ini"] = s["vig_fim"] = pd.NaT
-    for r in lim[(lim.id_gpi == gpi) & lim.vigencia_inicio.notna()].itertuples():
-        m = s.data >= r.vigencia_inicio
-        if pd.notna(r.vigencia_fim):
-            m &= s.data <= r.vigencia_fim
-        s.loc[m, "vig_ini"] = r.vigencia_inicio
-        s.loc[m, "vig_fim"] = r.vigencia_fim
-    return s
-
-
-def indice_capacidade(media, sigma, lie, lse):
-    if sigma is None or not sigma > 1e-12:
-        return None
-    lados = []
-    if pd.notna(lse):
-        lados.append((lse - media) / (3 * sigma))
-    if pd.notna(lie):
-        lados.append((media - lie) / (3 * sigma))
-    return min(lados) if lados else None
-
-
-def classificar(indice):
-    if indice is None:
-        return "-"
-    return next((rotulo for piso, rotulo in CLASSES_CAPACIDADE if indice >= piso), CLASSE_NEGATIVA)
-
-
-def advertencias_capacidade(g, res):
-    avisos = []
-    sinais = res["sinais"]
-    if ((sinais["we1"].mean() > MAX_PCT_3SIGMA) or sinais.any(axis=1).mean() > MAX_PCT_SINAIS):
-        avisos.append("indícios de instabilidade (ver CEP)")
-    anterior = g.valor.groupby(g.data.dt.year).shift()
-    r1 = g.valor.corr(anterior) if anterior.nunique() > 1 else np.nan
-    if abs(r1) > max(MAX_AUTOCORR, 2 / np.sqrt(len(g))):
-        avisos.append(f"autocorrelação relevante (r1 = {fmt(r1, 2)}), que distorce o sigma interno")
-    if g.valor.nunique() < 5:
-        avisos.append("poucos valores distintos (resolução baixa)")
-    elif abs(g.valor.skew()) > MAX_ASSIMETRIA or abs(g.valor.kurt()) > MAX_CURTOSE:
-        avisos.append("distribuição com indícios de não normalidade")
-    return avisos
-
-
-def secao_capacidade(r, lim, gpi, sufixo):
-    """Índices por faixa de especificação e vigência, sobre as leituras filtradas."""
-    st.markdown("##### Capacidade e desempenho do processo")
-    s = marcar_vigencia(r, lim, gpi).sort_values(["data", "batelada"], kind="stable")
-    com_spec = s[s.minimo.notna() | s.maximo.notna()]
-    if com_spec.empty:
-        st.info("Sem especificação cadastrada para o período: índices não calculados.")
-        return
-    chaves = ["vig_ini", "vig_fim", "minimo", "maximo"]
-    grupos = com_spec.groupby(chaves, dropna=False, sort=False)
-    for (ini, fim, lie, lse), g in grupos:
-        sigla = "k" if pd.notna(lie) and pd.notna(lse) else ("u" if pd.notna(lse) else "l")
-        spec = " · ".join(f"{n} {fmt(v, 3)}{sufixo}" for n, v in [("LIE", lie), ("LSE", lse)]
-                          if pd.notna(v))
-        ate = f"{fim:%d/%m/%Y}" if pd.notna(fim) else "em aberto"
-        st.caption(f"{spec} · vigência {ini:%d/%m/%Y} a {ate} · {len(g)} leituras de "
-                   f"{g.data.min():%d/%m/%Y} a {g.data.max():%d/%m/%Y}")
-        cp = pp = res = None
-        motivo = ""
-        if lie > lse:
-            motivo = "Limite mínimo maior que o máximo: revise o cadastro."
-        elif len(g) < MIN_OBS_CAPACIDADE:
-            motivo = f"Menos de {MIN_OBS_CAPACIDADE} observações: índices não calculados."
-        else:
-            # mesmo sigma interno (MR média / 1,128) do CEP, sem atravessar safras
-            res = calcular_cep(g, pd.Series(True, index=g.index), list(REGRAS_CEP))
-            media = g.valor.mean()
-            cp = indice_capacidade(media, res["sigma"] if res else None, lie, lse)
-            pp = indice_capacidade(media, g.valor.std(), lie, lse)
-            if cp is None or pp is None:
-                motivo = "Sigma nulo ou indisponível: índice correspondente não calculado."
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric(f"Capacidade (Cp{sigla})", fmt(cp, 2))
-        c2.metric(f"Desempenho (Pp{sigla})", fmt(pp, 2))
-        c3.metric("Fora da especificação", f"{fmt(fora(g.valor, g).mean() * 100, 1)}%")
-        c4.markdown(f"<small>Classificação (Pp{sigla})</small><br><b style='font-size:1.3rem'>"
-                    f"{classificar(pp)}</b>", unsafe_allow_html=True)
-        if motivo:
-            st.caption(motivo)
-        avisos = advertencias_capacidade(g, res) if res else []
-        if avisos:
-            st.caption("⚠️ Interprete com cautela: " + "; ".join(avisos) + ".")
-    sem = len(s) - len(com_spec)
-    if sem:
-        st.caption(f"{sem} leitura(s) sem especificação ficaram fora da análise.")
-
-
 # fragmento: trocar de variável redesenha só este trecho
 @getattr(st, "fragment", lambda f: f)
 def visao_variavel():
@@ -797,8 +692,6 @@ def visao_variavel():
     else:
         corte = x.quantile(0.99)
         acima = int((x > corte).sum())
-
-        secao_capacidade(r, lim, gpi, sufixo)
 
         st.markdown("##### Distribuição das leituras")
         fig = go.Figure(go.Histogram(x=x[x <= corte], nbinsx=40, showlegend=False))
