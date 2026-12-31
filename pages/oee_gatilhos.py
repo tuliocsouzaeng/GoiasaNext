@@ -690,8 +690,6 @@ def visao_variavel():
     if r.empty:
         st.info("Sem dados para os filtros selecionados.")
     else:
-        secao_cep(serie, r, gpi, unid, sufixo)
-
         corte = x.quantile(0.99)
         acima = int((x > corte).sum())
 
@@ -751,6 +749,8 @@ def visao_variavel():
         fig.update_yaxes(range=[base_y - folga, topo + folga], title_text=unid or None)
         fig.update_xaxes(type="category")
         mostrar(fig)
+
+        secao_cep(serie, r, gpi, unid, sufixo)
 
         with st.expander("Mais detalhes"):
             t = r.sort_values(["data", "batelada"], ascending=False)
