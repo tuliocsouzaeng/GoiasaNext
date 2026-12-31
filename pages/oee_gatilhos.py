@@ -434,6 +434,22 @@ def visao_variavel():
         fig.update_xaxes(type="category")
         mostrar(fig)
 
+        with st.expander("Mais detalhes"):
+            t = r.sort_values(["data", "batelada"], ascending=False)
+            sem_limite = t.minimo.isna() & t.maximo.isna()
+            t = t.assign(situacao=np.select([sem_limite, fora(t.valor, t)], ["Sem limite", "Fora"], "Dentro"))
+            st.caption(f"{len(t)} leituras usadas nos indicadores e gráficos acima.")
+            st.dataframe(
+                t[["data", "batelada", "valor", "minimo", "maximo", "situacao"]], hide_index=True,
+                column_config={
+                    "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                    "batelada": "Batelada",
+                    "valor": f"Valor{sufixo}",
+                    "minimo": f"Limite mínimo{sufixo}",
+                    "maximo": f"Limite máximo{sufixo}",
+                    "situacao": "Situação",
+                })
+
 
 if visao == "Variável":
     visao_variavel()
