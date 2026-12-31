@@ -28,6 +28,18 @@ ID_MOAGEM = 12777             # cana/hora efetiva: define o dia operacional
 NIVEIS = {1: "justificativa", 2: "análise", 3: "desvio crônico"}
 
 
+# _________________________ Parâmetros do CEP (carta I-MR) ______________________________
+D2 = 1.128                    # sigma interno = MR média / D2
+D4 = 3.267                    # LSC da carta MR = D4 x MR média
+REGRAS_CEP = {
+    "we1": "WE 1: 1 ponto além de 3σ",
+    "we2": "WE 2: 2 de 3 além de 2σ, mesmo lado",
+    "we3": "WE 3: 4 de 5 além de 1σ, mesmo lado",
+    "we4": "WE 4: 8 seguidos do mesmo lado da média",
+    "nelson": "Nelson: 6 seguidos crescentes ou decrescentes",
+}
+
+
 # _________________________ Importação dos Dados ______________________________
 # "Dados" (exportação do GPI, 1ª aba) e "Cadastros_OEE" (abas Variavel, Limite, Regra)
 @st.cache_resource
@@ -258,6 +270,52 @@ def calcular_eventos(leit, diario, lim, regras, var) -> tuple[pd.DataFrame, pd.D
         "disparo", ascending=False), estado
 
 
+# _________________________ Motor do CEP (I-MR) ______________________________
+def _contar_na_janela(marca, seg, janela, minimo):
+    """Quantidade de marcas nas últimas "janela" leituras, sem atravessar safras."""
+    return (marca.astype(float).groupby(seg).rolling(janela, min_periods=minimo).sum()
+            .droplevel(0).reindex(marca.index))
+
+
+def calcular_cep(s: pd.DataFrame, ref: pd.Series, ativas) -> dict | None:
+    """Limites a partir das leituras de referência e sinais sobre a série inteira.
+
+    "s" é a série de UMA variável, em ordem cronológica e com índice único; "ref" marca
+    as leituras de referência. Cada sinal é marcado na leitura que completa o padrão.
+    """
+    seg = s.data.dt.year  # safra: amplitude e sequências reiniciam
+    passo = s.valor.groupby(seg).diff()
+    mr = passo.abs()
+    # só amplitudes em que as duas leituras pertencem à referência
+    mr_ref = mr[ref & ref.groupby(seg).shift(fill_value=False).astype(bool)].dropna()
+    if mr_ref.empty:
+        return None
+    media, mr_medio = s.valor[ref].mean(), mr_ref.mean()
+    sigma = mr_medio / D2
+    z = (s.valor - media) / sigma if sigma > 0 else s.valor * np.nan
+
+    sinais = pd.DataFrame(index=s.index)
+    if "we1" in ativas:
+        sinais["we1"] = z.abs() > 3
+    for chave, corte, k, janela in [("we2", 2, 2, 3), ("we3", 1, 4, 5), ("we4", 0, 8, 8)]:
+        if chave in ativas:
+            marca = pd.Series(False, index=s.index)
+            for lado in (z > corte, z < -corte):
+                marca |= lado & (_contar_na_janela(lado, seg, janela, k) >= k)
+            sinais[chave] = marca
+    if "nelson" in ativas:  # 6 pontos = 5 variações seguidas no mesmo sentido
+        marca = pd.Series(False, index=s.index)
+        for sentido in (passo > 0, passo < 0):
+            marca |= _contar_na_janela(sentido, seg, 5, 5) >= 5
+        sinais["nelson"] = marca
+
+    lsc_mr = D4 * mr_medio
+    return {"media": media, "sigma": sigma, "lsc": media + 3 * sigma, "lic": media - 3 * sigma,
+            "mr": mr, "mr_medio": mr_medio, "lsc_mr": lsc_mr,
+            "sinal_mr": (mr > lsc_mr) if "we1" in ativas else pd.Series(False, index=s.index),
+            "sinais": sinais, "n_ref": int(ref.sum())}
+
+
 # _________________________ Dados (processados uma vez e guardados em cache) ______________
 @st.cache_data(ttl=1800, max_entries=1, show_spinner="Carregando dados do GPI...")
 def preparar():
@@ -482,6 +540,136 @@ if visao == "Eventos":
         st.caption("Verde: normal. Amarelo: justificativa. Laranja: análise de falha. Vermelho: desvio crônico "
                    "(nas regras por leitura, vermelho = fora do limite). Em branco: sem avaliação.")
 
+
+# _________________________ CEP: cartas I e MR ______________________________
+def grafico_carta(s, y, sinal, texto, linhas, nome, titulo_y, sufixo, especificacao=False):
+    """Uma carta em ordem cronológica: eixo por leitura, com interrupção entre safras."""
+    n = len(s)
+    pos = np.arange(n)
+    quebras = np.flatnonzero(np.diff(s.data.dt.year.to_numpy())) + 1
+
+    def cortar(v):
+        return np.insert(np.asarray(v, dtype=float), quebras, np.nan)
+
+    x = np.insert(pos.astype(float), quebras, quebras - 0.5)
+    info = np.insert(np.asarray(texto, dtype=object), quebras, "")
+    traco = go.Scattergl if n > 3000 else go.Scatter  # WebGL só em séries longas
+    fig = go.Figure(traco(
+        x=x, y=cortar(y), customdata=info, mode="lines+markers", name=nome,
+        line=dict(color="#636EFA", width=1.5), marker=dict(size=5),
+        hovertemplate="%{customdata}<extra></extra>"))
+    if especificacao:
+        # acompanha a vigência: o limite pode mudar ao longo do período
+        for col, rotulo in [("minimo", "Especificação mínima"), ("maximo", "Especificação máxima")]:
+            if s[col].notna().any():
+                unicos = s[col].dropna().unique()
+                valor = f": {fmt(unicos[0], 3)}{sufixo}" if len(unicos) == 1 else " (varia)"
+                fig.add_scatter(x=x, y=cortar(s[col]), mode="lines", name=rotulo + valor,
+                                line=dict(color="#EF553B", width=2), hoverinfo="skip")
+    for rotulo, v, cor, estilo in linhas:
+        fig.add_scatter(x=[-0.5, n - 0.5], y=[v, v], mode="lines",
+                        name=f"{rotulo}: {fmt(v, 3)}{sufixo}",
+                        line=dict(color=cor, dash=estilo, width=2), hoverinfo="skip")
+    marcados = np.flatnonzero(np.asarray(sinal, dtype=bool))
+    if marcados.size:
+        fig.add_trace(traco(
+            x=marcados, y=np.asarray(y, dtype=float)[marcados], mode="markers",
+            customdata=np.asarray(texto, dtype=object)[marcados], name="Sinal de causa especial",
+            marker=dict(symbol="diamond", size=10, color="#D62780"),
+            hovertemplate="%{customdata}<extra></extra>"))
+    marcas = np.unique(np.linspace(0, n - 1, min(n, 5)).round().astype(int))
+    fig.update_xaxes(range=[-1, n], tickmode="array", tickvals=marcas,
+                     ticktext=s.data.iloc[marcas].dt.strftime("%d/%m/%y").tolist())
+    fig.update_yaxes(title_text=titulo_y)
+    mostrar(fig, 440)
+
+
+def secao_cep(serie, r, gpi, unid, sufixo):
+    """CEP da variável selecionada. "serie" é o histórico completo; "r", o recorte filtrado."""
+    st.markdown("##### Controle estatístico de processo (I-MR)")
+    ativas = st.multiselect("Regras habilitadas", list(REGRAS_CEP), default=list(REGRAS_CEP),
+                            format_func=REGRAS_CEP.get, key="cep_regras")
+    modo = st.radio("Referência estatística", ["Período filtrado", "Período histórico fixo"],
+                    horizontal=True, key="cep_modo")
+    s = serie.sort_values(["data", "batelada"], kind="stable")
+    if modo == "Período filtrado":
+        ref = pd.Series(s.index.isin(r.index), index=s.index)
+    else:
+        fim_padrao = min(data_max, data_min.replace(month=12, day=31))
+        escolha = st.date_input("Período de referência", value=(data_min, fim_padrao),
+                                min_value=data_min, max_value=data_max,
+                                format="DD/MM/YYYY", key="cep_ref")
+        if len(escolha) != 2:
+            st.info("Selecione a data inicial e a final da referência.")
+            return
+        ref = s.data.between(*map(pd.Timestamp, escolha))
+
+    res = calcular_cep(s, ref, ativas)
+    if res is None:
+        st.info("A referência precisa ter ao menos duas leituras consecutivas na mesma safra.")
+        return
+    d_ref = s.data[ref]
+    st.caption(f"Referência: {res['n_ref']} leituras de {d_ref.min():%d/%m/%Y} a {d_ref.max():%d/%m/%Y} · "
+               f"média {fmt(res['media'], 3)}{sufixo} · σ interno {fmt(res['sigma'], 3)}{sufixo}")
+    if res["n_ref"] < 25:
+        st.warning("Referência com menos de 25 leituras: os limites de controle são pouco confiáveis.")
+    if not res["sigma"] > 0:
+        st.warning("Referência sem variação (σ = 0): as regras de Western Electric não são avaliadas.")
+
+    # os sinais usam o histórico completo; o recorte vale só para a exibição
+    na_tela = s.index.isin(r.index)
+    t = s[na_tela]
+    mr = res["mr"][na_tela]
+    sinais = res["sinais"][na_tela]
+    sinal_i = sinais.any(axis=1)
+    sinal_mr = res["sinal_mr"][na_tela]
+
+    regras_txt = pd.Series("", index=t.index)
+    for chave in sinais.columns:
+        regras_txt += np.where(sinais[chave], REGRAS_CEP[chave] + "<br>", "")
+    quando = (t.data.dt.strftime("%d/%m/%Y")
+              + np.where(t.batelada.notna(),
+                         " · batelada " + t.batelada.fillna(0).astype(int).astype(str), ""))
+    texto_i = quando + "<br>Valor: " + t.valor.map(lambda v: fmt(v, 3)) + sufixo + "<br>" + regras_txt
+    texto_mr = (quando + "<br>Amplitude: " + mr.map(lambda v: fmt(v, 3)) + sufixo
+                + np.where(sinal_mr, "<br>Acima do LSC", ""))
+
+    st.markdown("###### Carta de controle de individuais (I)")
+    grafico_carta(t, t.valor, sinal_i, texto_i,
+                  [("Média", res["media"], "#FFA15A", "dash"),
+                   ("LSC (+3σ)", res["lsc"], "#AB63FA", "dot"),
+                   ("LIC (-3σ)", res["lic"], "#AB63FA", "dot")],
+                  "Leituras", unid or None, sufixo, especificacao=True)
+
+    st.markdown("###### Carta de amplitude móvel (MR)")
+    grafico_carta(t, mr, sinal_mr, texto_mr,
+                  [("MR média", res["mr_medio"], "#FFA15A", "dash"),
+                   ("LSC", res["lsc_mr"], "#AB63FA", "dot"),
+                   ("LIC", 0.0, "#AB63FA", "dot")],
+                  "Amplitude móvel", unid or None, sufixo)
+    st.caption("Limites de controle vêm da variação do processo; os de especificação, do mapa de processo. "
+               "Cada sinal é marcado na leitura que completa o padrão. Na carta MR, o sinal é amplitude "
+               "acima do LSC e segue a opção WE 1. Amplitudes e sequências reiniciam a cada safra.")
+
+    qualquer = sinal_i | sinal_mr
+    with st.expander(f"Sinais detectados ({int(qualquer.sum())} leituras)"):
+        if not qualquer.any():
+            st.write("Nenhum sinal com as regras habilitadas.")
+        else:
+            motivo = (regras_txt.str.replace("<br>", "; ", regex=False)
+                      + np.where(sinal_mr, "MR acima do LSC; ", "")).str.rstrip("; ")
+            tab = t[["data", "batelada", "valor"]].assign(mr=mr, motivo=motivo)[qualquer]
+            st.dataframe(
+                tab.iloc[::-1], hide_index=True,
+                column_config={
+                    "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                    "batelada": "Batelada",
+                    "valor": f"Valor{sufixo}",
+                    "mr": f"Amplitude móvel{sufixo}",
+                    "motivo": "Sinal",
+                })
+
+
 # fragmento: trocar de variável redesenha só este trecho
 @getattr(st, "fragment", lambda f: f)
 def visao_variavel():
@@ -490,7 +678,8 @@ def visao_variavel():
     unid = unidades.get(gpi, "")
     sufixo = f" ({unid})" if unid else ""
     st.caption(f"Unidade de medida: {unid or 'não cadastrada'} · Código GPI: {int(gpi)}")
-    r = recortar(aplicar_limites(leit[leit.id_gpi == gpi], lim), "data")
+    serie = aplicar_limites(leit[leit.id_gpi == gpi], lim)
+    r = recortar(serie, "data")
     x = r.valor
     com_lim = r[r.minimo.notna() | r.maximo.notna()]
     p_fora = fora(com_lim.valor, com_lim).mean() * 100 if len(com_lim) else float("nan")
@@ -501,6 +690,8 @@ def visao_variavel():
     if r.empty:
         st.info("Sem dados para os filtros selecionados.")
     else:
+        secao_cep(serie, r, gpi, unid, sufixo)
+
         corte = x.quantile(0.99)
         acima = int((x > corte).sum())
 
@@ -521,8 +712,8 @@ def visao_variavel():
         fig.update_layout(xaxis_title=f"{nomes[gpi]}{sufixo}", yaxis_title="Leituras")
         mostrar(fig)
         if acima:
-            st.caption(f"{acima} leitura(s) acima de {fmt(corte, 2)}{sufixo} (percentil 99) ficam fora dos gráficos, "
-                       "mas entram nas estatísticas.")
+            st.caption(f"{acima} leitura(s) acima de {fmt(corte, 2)}{sufixo} (percentil 99) ficam fora do histograma "
+                       "e da evolução mensal, mas entram nas estatísticas.")
 
         st.markdown("##### Comparativo: leituras fora do limite")
         agrupar = st.radio("Comparar por", ["Ano", "Mês", "Semana"], index=0, horizontal=True)
