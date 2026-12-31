@@ -326,7 +326,7 @@ with st.expander("Filtros"):
     sel_vars = st.multiselect(
         "Variável (nome ou ID GPI)", sorted(nomes_var, key=nomes_var.get),
         format_func=lambda i: f"{int(i)} - {nomes_var[i]}",
-        help="Filtra os eventos e o calendário. Vazio = todas.")
+        help="Filtra o gráfico, os eventos e o calendário. Vazio = todas.")
 p0, p1 = map(pd.Timestamp, periodo if len(periodo) == 2 else (data_min, data_max))
 contexto_ph.markdown(
     f'<div class="contexto">{", ".join(safras) or "todas as safras"} · {produto.lower()} · '
@@ -393,20 +393,43 @@ visao = st.radio("Visão", ["Eventos", "Variável", "Detalhes técnicos"], horiz
                  label_visibility="collapsed")
 
 if visao == "Eventos":
+    st.markdown("##### Leituras fora da meta por variável")
+    base = recortar(leit, "data")
+    if sel_vars:
+        base = base[base.id_gpi.isin(sel_vars)]
+    base = aplicar_limites(base, lim)
+    base = base[base.minimo.notna() | base.maximo.notna()]
+
+    if base.empty:
+        st.info("Sem leituras com limite cadastrado para os filtros selecionados.")
+    else:
+        resumo = (base.assign(fora=fora(base.valor, base))
+                  .groupby("id_gpi")["fora"].agg(["sum", "size"]))
+        resumo["pct"] = resumo["sum"] / resumo["size"] * 100
+        resumo["nome"] = resumo.index.map(nomes_var)
+        resumo = resumo.sort_values(["pct", "sum"])
+
+        total = len(resumo)
+        if total > 1:
+            n_top = st.slider("Variáveis no gráfico (maior % fora primeiro)",
+                              1, total, min(10, total))
+            resumo = resumo.tail(n_top)  # ordem crescente: o fim são as piores
+
+        fig = go.Figure(go.Bar(
+            x=resumo.pct, y=resumo.nome, orientation="h",
+            text=[f"{fmt(v)}%" for v in resumo.pct],
+            textposition="outside", textfont_size=14, cliponaxis=False,
+            customdata=resumo[["sum", "size"]].to_numpy(),
+            hovertemplate="%{y}<br>%{x:.1f}% fora<br>"
+                          "%{customdata[0]} de %{customdata[1]} leituras<extra></extra>"))
+        fig.update_xaxes(title_text="Leituras fora da meta (%)", range=[0, 115])
+        fig.update_yaxes(type="category", tickfont_size=13, dtick=1, automargin=True)
+        mostrar(fig, max(300, 80 + 32 * len(resumo)))  # cresce com o nº de variáveis
+        st.caption("Considera apenas leituras com limite cadastrado.")
+
     if ev.empty:
         st.info("Nenhum evento para os filtros selecionados.")
     else:
-        st.markdown("##### Eventos por variável")
-        cont = ev.nome.value_counts().sort_values()
-        total = len(cont)
-        if total > 1:
-            n_top = st.slider("Variáveis no gráfico (mais eventos primeiro)", 1, total, min(10, total))
-            cont = cont.tail(n_top)  # ordem crescente: o fim são as que têm mais eventos
-        fig = px.bar(x=cont.values, y=cont.index, orientation="h", text=cont.values,
-                     labels={"x": "Eventos", "y": ""})
-        fig.update_traces(textposition="outside", textfont_size=14, cliponaxis=False)
-        fig.update_yaxes(tickfont_size=13, dtick=1, automargin=True)
-        mostrar(fig, max(300, 80 + 32 * len(cont)))  # cresce com o nº de variáveis
         with st.expander("Lista de eventos"):
             st.dataframe(
                 ev[["disparo", "nome", "nivel", "regra", "inicio", "fim",
